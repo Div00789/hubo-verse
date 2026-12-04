@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Bot,
   Hammer,
@@ -13,11 +13,14 @@ import {
   Calendar,
   Layers,
   ExternalLink,
+  Workflow,
+  Users,
 } from 'lucide-react';
-import { DEMO_HUBSPOT_CONNECTION, DEMO_LIVE_CLASSES, DEMO_PROJECTS } from '@huboverse/database';
+import { DEMO_LIVE_CLASSES, DEMO_PROJECTS } from '@huboverse/database';
+import type { UnifiedPortalMetrics } from '@huboverse/types';
 
 interface DashboardOverviewProps {
-  onNavigate: (tab: 'anna' | 'portals' | 'academy' | 'projects' | 'settings', mode?: 'CHAT' | 'BUILD') => void;
+  onNavigate: (tab: 'anna' | 'portals' | 'workflows' | 'academy' | 'projects' | 'settings', mode?: 'CHAT' | 'BUILD') => void;
   portalId?: string;
   portalName?: string;
   isPortalConnected?: boolean;
@@ -31,6 +34,33 @@ export const DashboardOverview: React.FC<DashboardOverviewProps> = ({
 }) => {
   const nextClass = DEMO_LIVE_CLASSES[0];
   const activeProject = DEMO_PROJECTS[0];
+  const [liveMetrics, setLiveMetrics] = useState<UnifiedPortalMetrics | null>(null);
+  const [isLoadingMetrics, setIsLoadingMetrics] = useState(false);
+
+  useEffect(() => {
+    setLiveMetrics(null);
+    if (!portalId || !isPortalConnected) return;
+
+    const controller = new AbortController();
+    setIsLoadingMetrics(true);
+    fetch(`/api/hubspot/metrics?portalId=${encodeURIComponent(portalId)}`, {
+      signal: controller.signal,
+    })
+      .then((res) => res.json())
+      .then((data) => {
+        if (data.success && data.metrics && String(data.portalId) === String(portalId)) {
+          setLiveMetrics(data.metrics);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setIsLoadingMetrics(false);
+        }
+      });
+
+    return () => controller.abort();
+  }, [portalId, isPortalConnected]);
 
   return (
     <div className="p-8 max-w-6xl mx-auto space-y-8 overflow-y-auto">
@@ -110,60 +140,97 @@ export const DashboardOverview: React.FC<DashboardOverviewProps> = ({
           </div>
         </div>
 
-        {/* AI Tokens */}
+        {/* Live Contacts */}
         <div
-          onClick={() => onNavigate('anna', 'CHAT')}
-          className="bg-[#0F172A] border border-[#1E293B] hover:border-orange-500/40 rounded-2xl p-5 cursor-pointer transition-all shadow-lg group"
-        >
-          <div className="flex items-center justify-between">
-            <span className="text-xs text-gray-400 font-medium">Anna Token Allowance</span>
-            <div className="p-2 rounded-lg bg-orange-500/10 text-[#FF5C00]">
-              <Sparkles className="w-4 h-4" />
-            </div>
-          </div>
-          <div className="text-lg font-bold text-white mt-2 font-mono">342k / 2.0M Used</div>
-          <div className="w-full bg-[#1E293B] h-1.5 rounded-full mt-2 overflow-hidden">
-            <div className="bg-[#FF5C00] h-full" style={{ width: '17%' }} />
-          </div>
-          <div className="text-[11px] text-gray-400 mt-1.5 flex items-center justify-between">
-            <span>83% Quota Free</span>
-            <span className="text-[#FF5C00] group-hover:underline">Chat &rarr;</span>
-          </div>
-        </div>
-
-        {/* Learning Academy */}
-        <div
-          onClick={() => onNavigate('academy')}
-          className="bg-[#0F172A] border border-[#1E293B] hover:border-purple-500/40 rounded-2xl p-5 cursor-pointer transition-all shadow-lg group"
-        >
-          <div className="flex items-center justify-between">
-            <span className="text-xs text-gray-400 font-medium">Learning Academy</span>
-            <div className="p-2 rounded-lg bg-purple-500/10 text-purple-400">
-              <BookOpen className="w-4 h-4" />
-            </div>
-          </div>
-          <div className="text-lg font-bold text-white mt-2">3 Masterclasses</div>
-          <div className="text-[11px] text-gray-400 mt-1 flex items-center justify-between">
-            <span>Live workshop in 2d</span>
-            <span className="text-purple-400 group-hover:underline">Browse &rarr;</span>
-          </div>
-        </div>
-
-        {/* Projects */}
-        <div
-          onClick={() => onNavigate('projects')}
+          onClick={() => onNavigate('portals')}
           className="bg-[#0F172A] border border-[#1E293B] hover:border-blue-500/40 rounded-2xl p-5 cursor-pointer transition-all shadow-lg group"
         >
           <div className="flex items-center justify-between">
-            <span className="text-xs text-gray-400 font-medium">Active Roadmaps</span>
+            <span className="text-xs text-gray-400 font-medium">Portal Contacts</span>
             <div className="p-2 rounded-lg bg-blue-500/10 text-blue-400">
-              <FolderKanban className="w-4 h-4" />
+              <Users className="w-4 h-4" />
             </div>
           </div>
-          <div className="text-lg font-bold text-white mt-2">CRM Overhaul</div>
+          <div className="text-lg font-bold text-white mt-2 font-mono">
+            {isLoadingMetrics
+              ? 'Loading...'
+              : liveMetrics?.contacts?.status === 'verified'
+              ? liveMetrics.contacts.total?.toLocaleString() ?? '0'
+              : isPortalConnected
+              ? 'Unable to Fetch'
+              : 'No Portal'}
+          </div>
+          <div className="text-[11px] text-gray-400 mt-1.5 flex items-center justify-between">
+            <span>
+              {liveMetrics?.contacts?.unassigned != null
+                ? `${liveMetrics.contacts.unassigned.toLocaleString()} unassigned`
+                : 'Live HubSpot Search'}
+            </span>
+            <span className="text-blue-400 group-hover:underline">View &rarr;</span>
+          </div>
+        </div>
+
+        {/* Live Deal Pipelines */}
+        <div
+          onClick={() => onNavigate('portals')}
+          className="bg-[#0F172A] border border-[#1E293B] hover:border-cyan-500/40 rounded-2xl p-5 cursor-pointer transition-all shadow-lg group"
+        >
+          <div className="flex items-center justify-between">
+            <span className="text-xs text-gray-400 font-medium">Deal Pipelines</span>
+            <div className="p-2 rounded-lg bg-cyan-500/10 text-cyan-400">
+              <Layers className="w-4 h-4" />
+            </div>
+          </div>
+          <div className="text-lg font-bold text-white mt-2">
+            {isLoadingMetrics
+              ? 'Loading...'
+              : liveMetrics?.dealPipelines?.status === 'verified'
+              ? `${liveMetrics.dealPipelines.total ?? 0} Pipelines`
+              : liveMetrics?.dealPipelines?.status === 'permission_denied'
+              ? 'Permission Required'
+              : isPortalConnected
+              ? 'Unable to Fetch'
+              : 'No Portal'}
+          </div>
           <div className="text-[11px] text-gray-400 mt-1 flex items-center justify-between">
-            <span>2 Milestones active</span>
-            <span className="text-blue-400 group-hover:underline">Roadmap &rarr;</span>
+            <span>
+              {liveMetrics?.deals?.status === 'verified'
+                ? `${liveMetrics.deals.openCount ?? 0} open deals`
+                : 'Pipelines v3 API'}
+            </span>
+            <span className="text-cyan-400 group-hover:underline">Inspect &rarr;</span>
+          </div>
+        </div>
+
+        {/* Live Workflows */}
+        <div
+          onClick={() => onNavigate('workflows')}
+          className="bg-[#0F172A] border border-[#1E293B] hover:border-amber-500/40 rounded-2xl p-5 cursor-pointer transition-all shadow-lg group"
+        >
+          <div className="flex items-center justify-between">
+            <span className="text-xs text-gray-400 font-medium">HubSpot Workflows</span>
+            <div className="p-2 rounded-lg bg-amber-500/10 text-amber-400">
+              <Workflow className="w-4 h-4" />
+            </div>
+          </div>
+          <div className="text-lg font-bold text-white mt-2">
+            {isLoadingMetrics
+              ? 'Loading...'
+              : liveMetrics?.workflows?.status === 'verified'
+              ? `${liveMetrics.workflows.total ?? 0} Total`
+              : liveMetrics?.workflows?.status === 'permission_denied'
+              ? 'Permission Required'
+              : isPortalConnected
+              ? 'Unable to Fetch'
+              : 'No Portal'}
+          </div>
+          <div className="text-[11px] text-gray-400 mt-1 flex items-center justify-between">
+            <span>
+              {liveMetrics?.workflows?.status === 'verified'
+                ? `${liveMetrics.workflows.active ?? 0} active`
+                : 'Automation v4 API'}
+            </span>
+            <span className="text-amber-400 group-hover:underline">Manage &rarr;</span>
           </div>
         </div>
       </div>

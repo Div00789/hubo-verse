@@ -4,11 +4,9 @@ import {
   getHubSpotConnectionByPortalId,
   saveHubSpotConnection,
   deleteHubSpotConnection,
-  getActiveRuntimePortalId,
   setActiveRuntimePortalId,
   getPortalSchemaRegistry,
-  DEMO_HUBSPOT_CONNECTION,
-  DEMO_PORTAL_SCHEMA_REGISTRY,
+  sanitizeConnectionForClient,
 } from '@huboverse/database';
 import { HubSpotLiveDataService } from '@huboverse/hubspot-sdk';
 
@@ -30,23 +28,24 @@ export async function GET(request: NextRequest) {
     activePortalId = allConnections.length > 0 ? allConnections[0].portalId : undefined;
   }
 
-  // Format connections safely (never expose raw secrets to client)
+  // Format connections safely (never expose raw or encrypted tokens to client)
   const formattedConnections = allConnections.map((conn) => {
+    const safeConn = sanitizeConnectionForClient(conn);
     const schema = getPortalSchemaRegistry(conn.portalId);
     return {
-      id: conn.id,
-      portalId: conn.portalId,
-      portalName: conn.portalName,
-      hubspotDomain: conn.hubspotDomain || `app.hubspot.com/reports-dashboard/${conn.portalId}`,
-      status: conn.status,
-      installedScopes: conn.installedScopes || [],
-      hubs: conn.hubs || {},
-      isLiveConnected: conn.status === 'CONNECTED',
-      lastSuccessfulCheck: conn.lastSuccessfulCheck || new Date().toLocaleTimeString(),
-      connectedUser: conn.connectedUser || conn.connectedByUserId || 'Authorized User',
-      connectedAt: conn.connectedAt,
-      lastSyncedAt: conn.lastSyncedAt,
-      authMethod: conn.authMethod || 'OAUTH',
+      id: safeConn.id,
+      portalId: safeConn.portalId,
+      portalName: safeConn.portalName,
+      hubspotDomain: safeConn.hubspotDomain || `app.hubspot.com/reports-dashboard/${safeConn.portalId}`,
+      status: safeConn.status,
+      installedScopes: safeConn.installedScopes || [],
+      hubs: safeConn.hubs || {},
+      isLiveConnected: safeConn.status === 'CONNECTED',
+      lastSuccessfulCheck: safeConn.lastSuccessfulCheck || 'Never',
+      connectedUser: safeConn.connectedUser || safeConn.connectedByUserId || 'Authorized User',
+      connectedAt: safeConn.connectedAt,
+      lastSyncedAt: safeConn.lastSyncedAt,
+      authMethod: safeConn.authMethod || 'OAUTH',
       verifiedPropertiesCount:
         (schema.properties.contacts?.length || 0) + (schema.properties.deals?.length || 0),
       verifiedPipelinesCount: schema.pipelines.deals?.length || 0,
@@ -82,77 +81,14 @@ export async function POST(request: NextRequest) {
     const allConnections = getAllHubSpotConnections();
 
     if (action === 'add_portal') {
-      const { targetPortalId, portalName, accessToken, refreshToken, connectedUser } = body;
-      const cleanId = String(targetPortalId || portalId || '').trim();
-      if (!cleanId) {
-        return NextResponse.json(
-          { error: 'MISSING_PORTAL_ID', message: 'Valid HubSpot Portal ID is required.' },
-          { status: 400 }
-        );
-      }
-
-      const cleanName = portalName?.trim() || `HubSpot Account #${cleanId}`;
-      const newConnection = {
-        id: `conn_hs_${cleanId}`,
-        organizationId: 'org_enterprise_01',
-        workspaceId: 'org_enterprise_01',
-        portalId: cleanId,
-        portalName: cleanName,
-        accountName: cleanName,
-        hubspotDomain: `app.hubspot.com/reports-dashboard/${cleanId}`,
-        installedScopes: [
-          'crm.objects.contacts.read',
-          'crm.objects.contacts.write',
-          'crm.schemas.contacts.read',
-          'crm.schemas.contacts.write',
-          'crm.objects.deals.read',
-          'crm.objects.deals.write',
-          'crm.schemas.deals.read',
-          'crm.objects.companies.read',
-          'crm.objects.owners.read',
-          'automation',
-          'crm.lists.read',
-          'crm.lists.write',
-        ],
-        hubs: {
-          Marketing: 'Professional' as const,
-          Sales: 'Enterprise' as const,
-          Service: 'Professional' as const,
-          Operations: 'Starter' as const,
-          CMS: 'Starter' as const,
+      return NextResponse.json(
+        {
+          error: 'OAUTH_REQUIRED',
+          message:
+            'Manual API keys and Private App Tokens are disabled. Please connect HubSpot portals exclusively through Official OAuth 2.0.',
         },
-        status: 'CONNECTED' as const,
-        connectionStatus: 'CONNECTED' as const,
-        connectedByUserId: connectedUser || 'Authorized User',
-        connectedUser: connectedUser || 'Authorized User',
-        connectedAt: new Date().toISOString(),
-        lastSyncedAt: new Date().toISOString(),
-        lastSuccessfulCheck: new Date().toLocaleTimeString(),
-        lastVerifiedAt: new Date().toISOString(),
-        authMethod: (accessToken || refreshToken ? 'OAUTH' : 'PAT') as any,
-        isLiveConnected: true,
-        refreshToken: refreshToken || undefined,
-        accessToken: accessToken || undefined,
-      };
-
-      saveHubSpotConnection(newConnection);
-      setActiveRuntimePortalId(cleanId);
-
-      const response = NextResponse.json({
-        success: true,
-        action: 'add_portal',
-        portalId: cleanId,
-        connection: newConnection,
-      });
-
-      response.cookies.set('active_hubspot_portal', cleanId, {
-        path: '/',
-        sameSite: 'lax',
-        secure: process.env.NODE_ENV === 'production',
-        maxAge: 60 * 60 * 24 * 30,
-      });
-
-      return response;
+        { status: 400 }
+      );
     }
 
     if (action === 'select_portal') {

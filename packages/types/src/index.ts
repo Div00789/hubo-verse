@@ -195,11 +195,13 @@ export type InternalWorkflowActionType =
   | 'DELAY'
   | 'SET_PROPERTY'
   | 'CREATE_TASK'
+  | 'ASSIGN_OWNER'
   | 'SEND_INTERNAL_NOTIFICATION'
   | 'SEND_MARKETING_EMAIL'
   | 'ADD_TO_LIST'
   | 'REMOVE_FROM_LIST'
-  | 'IF_THEN_BRANCH';
+  | 'IF_THEN_BRANCH'
+  | 'PRESERVED_RAW';
 
 export type InternalWorkflowType = 'CONTACT_FLOW' | 'PLATFORM_FLOW';
 export type InternalObjectType = 'CONTACT' | 'DEAL' | 'COMPANY' | 'TICKET';
@@ -213,17 +215,24 @@ export interface WorkflowFilter {
 export interface EnrollmentTrigger {
   logic: 'AND' | 'OR';
   filters: WorkflowFilter[];
+  rawEnrollmentCriteria?: Record<string, any>;
 }
 
 export interface WorkflowStep {
   stepId: string;
   actionType: InternalWorkflowActionType;
   description: string;
+  /** Original HubSpot actionTypeId (e.g. '0-1', '0-3', '0-5', '0-8') for lossless preservation */
+  hubspotActionTypeId?: string;
+  /** Original HubSpot v4 raw action payload for safe round-trip preservation on edits */
+  rawAction?: Record<string, any>;
+  /** True when action cannot be safely edited in HuboVerse UI and must be preserved verbatim */
+  isUnsupportedForEdit?: boolean;
   fields: {
     // DELAY
     duration_value?: number;
     duration_unit?: 'MINUTES' | 'HOURS' | 'DAYS';
-    // SET_PROPERTY
+    // SET_PROPERTY / ASSIGN_OWNER
     property_name?: string;
     value?: any;
     // CREATE_TASK
@@ -250,14 +259,18 @@ export interface WorkflowStep {
 }
 
 export interface WorkflowDefinition {
+  id?: string;
+  revisionId?: string;
   name: string;
   type: InternalWorkflowType;
   objectType: InternalObjectType;
-  isEnabled: false; // Must ALWAYS be false initially!
+  objectTypeId?: string;
+  isEnabled: boolean; // False by default on create unless explicitly activated by user
   reEnrollment: boolean;
   enrollmentTrigger: EnrollmentTrigger;
   startStepId: string;
   steps: WorkflowStep[];
+  rawFlowMetadata?: Record<string, any>;
 }
 
 export interface WorkflowBlueprint {
@@ -346,6 +359,7 @@ export interface WorkflowDeploymentRecord {
   id: string;
   organizationId: string;
   portalId: string;
+  approvedByUserId?: string;
   blueprintId: string;
   blueprintVersion: number;
   idempotencyKey: string;
@@ -517,6 +531,7 @@ export type MetricVerificationStatus =
   | 'partial'
   | 'unavailable'
   | 'permission_denied'
+  | 'needs_reauth'
   | 'unsupported'
   | 'stale'
   | 'error';
@@ -670,6 +685,79 @@ export interface PortalHealthAnalysis {
   recommendations: PortalHealthRecommendation[];
 }
 
+export interface PipelineSummaryItem {
+  id: string;
+  label: string;
+  objectType: 'deals' | 'tickets';
+  stagesCount: number;
+  dealCount?: number | null;
+  archived?: boolean;
+}
+
+export interface HubSpotDiagnosticsReport {
+  requestedPortalId: string;
+  verifiedTokenHubId: string | null;
+  identityMatch: boolean;
+  connectionStatus: 'CONNECTED' | 'NEEDS_REAUTH' | 'DISCONNECTED' | 'IDENTITY_MISMATCH';
+  portalName: string;
+  authorizedUser?: string;
+  grantedScopes: string[];
+  missingRecommendedScopes: string[];
+  lastSuccessfulApiRequest?: string;
+  lastSuccessfulSync?: string;
+  dealPipelinesCount: number | null;
+  ticketPipelinesCount: number | null;
+  dealPipelinesReturned: Array<{ id: string; label: string; stagesCount: number }>;
+  ticketPipelinesReturned: Array<{ id: string; label: string; stagesCount: number }>;
+  paginationStatus: string;
+  apiEndpointsUsed: Array<{
+    endpoint: string;
+    version: string;
+    status: number | string;
+    paginated?: boolean;
+    notes?: string;
+  }>;
+  errors: string[];
+}
+
+export interface HubSpotWorkflowV4Summary {
+  id: string;
+  name: string;
+  type: string;
+  flowType?: string;
+  objectTypeId?: string;
+  isEnabled: boolean;
+  revisionId?: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface WorkflowChangeAuditEntry {
+  id: string;
+  userId: string;
+  portalId: string;
+  workflowId: string;
+  workflowName: string;
+  action: 'CREATE' | 'UPDATE' | 'ACTIVATE' | 'DEACTIVATE';
+  revisionId?: string;
+  verificationResult: 'VERIFIED' | 'CONFLICT' | 'FAILED';
+  details: string;
+  timestamp: string;
+}
+
+export interface PortalBuilderMetadata {
+  portalId: string;
+  portalName: string;
+  retrievedAt: string;
+  properties: Record<string, HubSpotPropertyMetadata[]>;
+  dealPipelines: HubSpotPipelineMetadata[];
+  ticketPipelines: HubSpotPipelineMetadata[];
+  owners: HubSpotOwnerMetadata[];
+  lists: HubSpotListMetadata[];
+  marketingEmails: Array<{ id: string; name: string; isAvailable: boolean }>;
+  limitations: string[];
+}
+
 export interface UnifiedPortalMetrics {
   portalId: string;
   portalName: string;
@@ -698,6 +786,7 @@ export interface UnifiedPortalMetrics {
     closedLostCount?: number | null;
     totalPipelineValue: number | null;
     formattedPipelineValue: string;
+    dealsByPipeline?: Record<string, number>;
     status: MetricVerificationStatus;
     verifiedAt?: string;
     source?: string;
@@ -706,7 +795,19 @@ export interface UnifiedPortalMetrics {
   dealPipelines?: {
     total: number | null;
     totalStages?: number | null;
+    pipelines?: PipelineSummaryItem[];
     status: MetricVerificationStatus;
+    reason?: string;
+    verifiedAt?: string;
+    source?: string;
+    definition?: string;
+  };
+  ticketPipelines?: {
+    total: number | null;
+    totalStages?: number | null;
+    pipelines?: PipelineSummaryItem[];
+    status: MetricVerificationStatus;
+    reason?: string;
     verifiedAt?: string;
     source?: string;
     definition?: string;
@@ -733,6 +834,14 @@ export interface UnifiedPortalMetrics {
     verifiedAt?: string;
     source?: string;
   };
+  marketing?: {
+    listsCount: number | null;
+    listsStatus: MetricVerificationStatus;
+    emailsCount: number | null;
+    emailsStatus: MetricVerificationStatus;
+    reason?: string;
+  };
+  diagnostics?: HubSpotDiagnosticsReport;
   lastSyncedAt: string;
 }
 

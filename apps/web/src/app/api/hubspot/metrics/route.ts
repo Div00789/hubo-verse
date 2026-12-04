@@ -59,10 +59,32 @@ export async function GET(request: NextRequest) {
       metrics,
     });
   } catch (err: any) {
+    const msg = String(err?.message || '');
+    if (msg.startsWith('PORTAL_IDENTITY_MISMATCH')) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: 'PORTAL_IDENTITY_MISMATCH',
+          message: msg,
+        },
+        { status: 403 }
+      );
+    }
+    if (msg.startsWith('NO_TOKEN') || msg.startsWith('TOKEN_INVALID') || msg.startsWith('TOKEN_INACTIVE') || msg.startsWith('NEEDS_REAUTH')) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: 'NEEDS_REAUTH',
+          message: msg,
+        },
+        { status: 401 }
+      );
+    }
     return NextResponse.json(
       {
         success: false,
-        error: err.message,
+        error: 'METRICS_FETCH_ERROR',
+        message: msg,
       },
       { status: 500 }
     );

@@ -9,9 +9,12 @@ export async function GET(request: NextRequest) {
   const clientSecret = process.env.HUBSPOT_CLIENT_SECRET;
   const origin = request.nextUrl.origin;
   const isLocalhost = origin.includes('localhost') || origin.includes('127.0.0.1');
+  const envRedirect = process.env.HUBSPOT_REDIRECT_URI;
   const redirectUri = isLocalhost
     ? `${origin}/api/auth/hubspot/callback`
-    : process.env.HUBSPOT_REDIRECT_URI || `${origin}/api/auth/hubspot/callback`;
+    : envRedirect && envRedirect.includes('/api/auth/hubspot/callback')
+    ? envRedirect
+    : `${origin}/api/auth/hubspot/callback`;
 
   // Detect missing credentials
   if (!clientId || !clientSecret || clientId === 'demo_client_id') {

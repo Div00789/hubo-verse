@@ -11,6 +11,7 @@ import { AcademyCatalog } from '@/components/AcademyCatalog';
 import { ProjectsTracker } from '@/components/ProjectsTracker';
 import { OrgSettings } from '@/components/OrgSettings';
 import { ExpertManagement } from '@/components/ExpertManagement';
+import { WorkflowsDashboard } from '@/components/WorkflowsDashboard';
 
 export default function AppHomePage() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('home');
@@ -28,7 +29,7 @@ export default function AppHomePage() {
     if (typeof window !== 'undefined') {
       const params = new URLSearchParams(window.location.search);
       const tabParam = params.get('tab') as ActiveTab | null;
-      if (tabParam && ['home', 'anna', 'portals', 'academy', 'experts', 'projects', 'settings'].includes(tabParam)) {
+      if (tabParam && ['home', 'anna', 'portals', 'workflows', 'academy', 'experts', 'projects', 'settings'].includes(tabParam)) {
         setActiveTab(tabParam);
       }
     }
@@ -67,6 +68,8 @@ export default function AppHomePage() {
         return annaMode === 'CHAT' ? 'Anna AI — Chat Mode' : 'Anna AI — Build Mode';
       case 'portals':
         return 'HubSpot Portals';
+      case 'workflows':
+        return 'HubSpot Workflows & Visual Builder';
       case 'academy':
         return 'Learning Academy & Live Classes';
       case 'experts':
@@ -90,6 +93,8 @@ export default function AppHomePage() {
           : 'Safe 4-stage execution console with capability check and dry-run schema diff';
       case 'portals':
         return 'Multi-portal connections with encrypted credential storage';
+      case 'workflows':
+        return 'Create, inspect, and modify live HubSpot Automation v4 workflows';
       case 'academy':
         return 'LiveKit cloud workshops and Mux on-demand video masterclasses';
       case 'experts':
@@ -195,6 +200,14 @@ export default function AppHomePage() {
                 setAnnaMode('CHAT');
               }}
               onOpenBuildWithPrompt={(prompt) => handleSwitchToBuild(prompt)}
+            />
+          )}
+
+          {activeTab === 'workflows' && (
+            <WorkflowsDashboard
+              portalId={activePortalId}
+              portalName={activePortalName}
+              isPortalConnected={isPortalConnected}
             />
           )}
 

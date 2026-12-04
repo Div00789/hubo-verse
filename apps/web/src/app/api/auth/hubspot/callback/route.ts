@@ -1,14 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import {
   HubSpotOAuthManager,
-  encryptToken,
   registerPortalRefreshToken,
 } from '@huboverse/hubspot-sdk';
 import {
-  savePortalSchemaRegistry,
   saveHubSpotConnection,
   setActiveRuntimePortalId,
-  DEMO_PORTAL_SCHEMA_REGISTRY,
 } from '@huboverse/database';
 
 export const dynamic = 'force-dynamic';
@@ -48,9 +45,12 @@ export async function GET(request: NextRequest) {
   const clientId = process.env.HUBSPOT_CLIENT_ID;
   const clientSecret = process.env.HUBSPOT_CLIENT_SECRET;
   const isLocalhost = origin.includes('localhost') || origin.includes('127.0.0.1');
+  const envRedirect = process.env.HUBSPOT_REDIRECT_URI;
   const redirectUri = isLocalhost
     ? `${origin}/api/auth/hubspot/callback`
-    : process.env.HUBSPOT_REDIRECT_URI || `${origin}/api/auth/hubspot/callback`;
+    : envRedirect && envRedirect.includes('/api/auth/hubspot/callback')
+    ? envRedirect
+    : `${origin}/api/auth/hubspot/callback`;
 
   if (!clientId || !clientSecret) {
     return NextResponse.redirect(
@@ -64,17 +64,31 @@ export async function GET(request: NextRequest) {
     const tokenInfo = await oauthManager.verifyTokenInfo(tokens.access_token);
 
     const portalId = String(tokenInfo.hub_id);
-    const portalName = (tokenInfo as any).hub_name || `HubSpot Account #${tokenInfo.hub_id}`;
+    let portalName = (tokenInfo as any).hub_name || '';
     const userEmail = tokenInfo.user || 'Authorized User';
+    let uiDomain = `app.hubspot.com/reports-dashboard/${portalId}`;
 
-    // Encrypt tokens using AES-256-GCM
-    const encryptionKey =
-      process.env.HUBSPOT_TOKEN_ENCRYPTION_KEY ||
-      '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+    // Retrieve live account details from HubSpot Account Info API
+    try {
+      const acctRes = await fetch('https://api.hubapi.com/account-info/v3/details', {
+        headers: { Authorization: `Bearer ${tokens.access_token}` },
+      });
+      if (acctRes.ok) {
+        const acct = await acctRes.json();
+        portalName = acct.portalName || acct.companyName || portalName;
+        if (acct.uiDomain) {
+          uiDomain = `${acct.uiDomain}/reports-dashboard/${portalId}`;
+        }
+      }
+    } catch {
+      // Optional account detail enrichment
+    }
 
-    encryptToken(tokens.access_token, encryptionKey);
+    if (!portalName) {
+      portalName = `HubSpot Portal #${portalId}`;
+    }
+
     if (tokens.refresh_token) {
-      encryptToken(tokens.refresh_token, encryptionKey);
       registerPortalRefreshToken(
         portalId,
         tokens.refresh_token,
@@ -83,21 +97,13 @@ export async function GET(request: NextRequest) {
       );
     }
 
-    // Cache / ground schema registry for the newly connected portal
-    savePortalSchemaRegistry(portalId, {
-      ...DEMO_PORTAL_SCHEMA_REGISTRY,
-      portalId,
-      portalName,
-      refreshedAt: new Date().toISOString(),
-    });
-
-    // Save Connected Account in Dynamic Store
+    // Save Connected Account in encrypted server-side store (no demo schema seeding!)
     saveHubSpotConnection({
       id: `conn_hs_${portalId}`,
       organizationId: 'org_enterprise_01',
       portalId,
       portalName,
-      hubspotDomain: `app.hubspot.com/reports-dashboard/${portalId}`,
+      hubspotDomain: uiDomain,
       installedScopes: tokenInfo.scopes || [],
       hubs: {
         Marketing: 'Professional',
@@ -128,10 +134,11 @@ export async function GET(request: NextRequest) {
     // Clear the state cookie
     response.cookies.delete('hubspot_oauth_state');
 
-    // Set connected portal cookie for quick client hydration
+    // Set connected portal cookie for session routing (no tokens stored in client-readable cookies)
     response.cookies.set('active_hubspot_portal', portalId, {
       path: '/',
       sameSite: 'lax',
+      httpOnly: false,
       secure: process.env.NODE_ENV === 'production',
       maxAge: 60 * 60 * 24 * 30, // 30 days
     });

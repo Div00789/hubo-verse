@@ -12,6 +12,8 @@ import type {
   VerifiedStatisticItem,
   PortalAuditActionItem,
   UnifiedPortalMetrics,
+  PipelineSummaryItem,
+  HubSpotDiagnosticsReport,
 } from '@huboverse/types';
 
 // Per-portal token store for multi-account automatic token refresh across requests
@@ -42,6 +44,14 @@ export function unregisterPortalToken(portalId: string): void {
 
 export class HubSpotLiveDataService {
   private portalId: string;
+  private endpointTrace: Array<{
+    endpoint: string;
+    version: string;
+    status: number | string;
+    paginated?: boolean;
+    notes?: string;
+  }> = [];
+  private lastSuccessfulRequestAt?: string;
 
   constructor(portalId?: string) {
     this.portalId = String(portalId || '').trim();
@@ -94,7 +104,7 @@ export class HubSpotLiveDataService {
         refresh_token: refreshToken,
       });
 
-      const res = await fetch('https://api.hubapi.com/oauth/v1/token', {
+      const res = await fetch('https://api.hubapi.com/oauth/v3/token', {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: params.toString(),
@@ -106,12 +116,15 @@ export class HubSpotLiveDataService {
         portalTokenMap.set(this.portalId, {
           accessToken: data.access_token,
           expiresAt,
-          refreshToken,
+          refreshToken: data.refresh_token || refreshToken,
         });
 
-        // Persist token in storage
+        // Persist refreshed token encrypted in storage
         if (persistentConn) {
           persistentConn.accessToken = data.access_token;
+          if (data.refresh_token) {
+            persistentConn.refreshToken = data.refresh_token;
+          }
           persistentConn.tokenExpiresAt = expiresAt;
           persistentConn.lastSuccessfulCheck = new Date().toLocaleTimeString();
           persistentConn.status = 'CONNECTED';
@@ -121,8 +134,16 @@ export class HubSpotLiveDataService {
 
         return data.access_token;
       }
+
+      if (res.status === 400 || res.status === 401) {
+        if (persistentConn) {
+          persistentConn.status = 'NEEDS_REAUTH';
+          persistentConn.connectionStatus = 'NEEDS_REAUTH';
+          savePersistentConnection(persistentConn);
+        }
+      }
     } catch {
-      // Fallback
+      // Network failure during refresh
     }
 
     return null;
@@ -173,46 +194,104 @@ export class HubSpotLiveDataService {
       throw new Error(`NO_TOKEN: No valid HubSpot access token found for portal #${this.portalId}. Re-authentication required.`);
     }
 
-    const res = await this.fetchApi<any>(`/oauth/v1/access-tokens/${token}`);
-    if (res.status !== 200 || !res.data) {
-      throw new Error(`TOKEN_INVALID: Failed to inspect access token for portal #${this.portalId}: ${res.error || 'Unknown error'}`);
+    let tokenHubId = '';
+    let hubName: string | undefined;
+    let user: string | undefined;
+    let scopes: string[] = [];
+
+    const clientId = process.env.HUBSPOT_CLIENT_ID || process.env.HUBSPOT_MCP_CLIENT_ID;
+    const clientSecret = process.env.HUBSPOT_CLIENT_SECRET || process.env.HUBSPOT_MCP_CLIENT_SECRET;
+
+    if (clientId && clientSecret && clientId !== 'demo_client_id') {
+      try {
+        const params = new URLSearchParams({
+          client_id: clientId,
+          client_secret: clientSecret,
+          token,
+          token_type_hint: 'access_token',
+        });
+        const introspectRes = await fetch('https://api.hubapi.com/oauth/v3/token/introspect', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: params.toString(),
+        });
+        this.recordTrace('POST /oauth/v3/token/introspect', 'v3', introspectRes.status);
+        if (introspectRes.ok) {
+          const introData = await introspectRes.json();
+          if (introData.active === false) {
+            throw new Error(`TOKEN_INVALID: Access token for portal #${this.portalId} is inactive.`);
+          }
+          if (introData.hub_id) {
+            tokenHubId = String(introData.hub_id);
+            scopes = Array.isArray(introData.scopes) ? introData.scopes : [];
+          }
+        }
+      } catch (err: any) {
+        if (err.message?.startsWith('TOKEN_INVALID')) throw err;
+      }
     }
 
-    const tokenHubId = String(res.data.hub_id);
+    // Also inspect v1 metadata for hub_name / user email if needed
+    const v1Res = await this.fetchApi<any>(`/oauth/v1/access-tokens/${token}`);
+    if (v1Res.status === 200 && v1Res.data) {
+      if (!tokenHubId) {
+        tokenHubId = String(v1Res.data.hub_id);
+      }
+      hubName = v1Res.data.hub_name || hubName;
+      user = v1Res.data.user || user;
+      if (scopes.length === 0 && Array.isArray(v1Res.data.scopes)) {
+        scopes = v1Res.data.scopes;
+      }
+    } else if (!tokenHubId) {
+      throw new Error(`TOKEN_INVALID: Failed to inspect access token for portal #${this.portalId}: ${v1Res.error || 'Unknown error'}`);
+    }
+
     if (tokenHubId !== String(this.portalId)) {
       throw new Error(
         `PORTAL_IDENTITY_MISMATCH: Security violation: Current token belongs to portal #${tokenHubId}, but requested portal is #${this.portalId}. Cross-portal data access blocked.`
       );
     }
 
+    const conn = getPersistentConnectionByPortalId(this.portalId);
     return {
-      hubId: res.data.hub_id,
-      hubName: res.data.hub_name,
-      user: res.data.user,
-      scopes: res.data.scopes || [],
+      hubId: Number(tokenHubId),
+      hubName: hubName || conn?.portalName,
+      user: user || conn?.connectedUser,
+      scopes: scopes.length > 0 ? scopes : (conn?.installedScopes || []),
     };
+  }
+
+  private recordTrace(
+    endpoint: string,
+    version: string,
+    status: number | string,
+    paginated?: boolean,
+    notes?: string
+  ): void {
+    const existingIdx = this.endpointTrace.findIndex((t) => t.endpoint === endpoint);
+    const entry = { endpoint, version, status, paginated, notes };
+    if (existingIdx >= 0) {
+      this.endpointTrace[existingIdx] = entry;
+    } else {
+      this.endpointTrace.push(entry);
+    }
+    if (typeof status === 'number' && status >= 200 && status < 300) {
+      this.lastSuccessfulRequestAt = new Date().toISOString();
+    }
   }
 
   /**
    * Unified Portal Metrics Engine: Returns aggregated, verified live metrics
-   * across Contacts, Companies, Deals, Owners, Workflows, and Tickets.
+   * across Contacts, Companies, Deals, Deal & Ticket Pipelines, Owners, Workflows, Marketing, and Tickets.
    */
   public async getPortalMetrics(): Promise<UnifiedPortalMetrics> {
     const now = new Date().toISOString();
-    let portalName = 'HubSpot Portal';
-    let userEmail: string | undefined = undefined;
+    this.endpointTrace = [];
 
-    try {
-      const identity = await this.validatePortalIdentity();
-      portalName = identity.hubName || portalName;
-      userEmail = identity.user;
-    } catch {
-      const conn = getPersistentConnectionByPortalId(this.portalId);
-      if (conn) {
-        portalName = conn.portalName || conn.accountName || portalName;
-        userEmail = conn.connectedUser;
-      }
-    }
+    // Mandatory strict portal identity validation before any CRM query
+    const identity = await this.validatePortalIdentity();
+    const portalName = identity.hubName || `HubSpot Portal #${this.portalId}`;
+    const userEmail = identity.user;
 
     // Execute queries in parallel for efficiency
     const [
@@ -223,7 +302,9 @@ export class HubSpotLiveDataService {
       owners,
       workflows,
       tickets,
-      pipelines,
+      dealPipelines,
+      ticketPipelines,
+      marketingAudit,
       myContacts,
     ] = await Promise.all([
       this.getContactCount().catch(() => null),
@@ -234,14 +315,99 @@ export class HubSpotLiveDataService {
       this.getWorkflowInventory().catch(() => null),
       this.getTicketCount().catch(() => null),
       this.getPipelines().catch(() => null),
+      this.getTicketPipelines().catch(() => null),
+      this.getMarketingHubAudit().catch(() => null),
       this.getMyContactsCount(userEmail).catch(() => ({ count: null, ownerName: undefined, ownerId: undefined })),
     ]);
 
-    const workflowBreakdown = (workflows as any)?.breakdown || {};
+    const wfObj = typeof workflows?.value === 'object' && workflows?.value !== null ? workflows.value : null;
     const totalWorkflows =
-      workflows?.value !== null && workflows?.value !== undefined
-        ? Number(workflows.value)
+      wfObj?.totalWorkflows !== undefined && wfObj?.totalWorkflows !== null
+        ? Number(wfObj.totalWorkflows)
+        : typeof workflows?.value === 'number'
+        ? workflows.value
         : null;
+    const activeWorkflows =
+      wfObj?.activeWorkflows !== undefined && wfObj?.activeWorkflows !== null
+        ? Number(wfObj.activeWorkflows)
+        : null;
+    const inactiveWorkflows =
+      wfObj?.inactiveWorkflows !== undefined && wfObj?.inactiveWorkflows !== null
+        ? Number(wfObj.inactiveWorkflows)
+        : null;
+
+    const dealPipeVal = typeof dealPipelines?.value === 'object' && dealPipelines?.value !== null ? dealPipelines.value : null;
+    const ticketPipeVal = typeof ticketPipelines?.value === 'object' && ticketPipelines?.value !== null ? ticketPipelines.value : null;
+
+    const recommendedScopes = [
+      'crm.objects.contacts.read',
+      'crm.objects.companies.read',
+      'crm.objects.deals.read',
+      'crm.schemas.deals.read',
+      'crm.objects.tickets.read',
+      'crm.schemas.tickets.read',
+      'crm.objects.owners.read',
+      'automation',
+      'crm.lists.read',
+    ];
+    const missingRecommendedScopes = recommendedScopes.filter((s) => !identity.scopes.includes(s));
+
+    const diagnostics: HubSpotDiagnosticsReport = {
+      requestedPortalId: this.portalId,
+      verifiedTokenHubId: String(identity.hubId),
+      identityMatch: String(identity.hubId) === String(this.portalId),
+      connectionStatus: 'CONNECTED',
+      portalName,
+      authorizedUser: userEmail,
+      grantedScopes: identity.scopes,
+      missingRecommendedScopes,
+      lastSuccessfulApiRequest: this.lastSuccessfulRequestAt || now,
+      lastSuccessfulSync: now,
+      dealPipelinesCount: dealPipeVal?.totalPipelines ?? null,
+      ticketPipelinesCount: ticketPipeVal?.totalPipelines ?? null,
+      dealPipelinesReturned: Array.isArray(dealPipeVal?.pipelines)
+        ? dealPipeVal.pipelines.map((p: any) => ({
+            id: String(p.id),
+            label: p.label || String(p.id),
+            stagesCount: p.stages?.length || 0,
+          }))
+        : [],
+      ticketPipelinesReturned: Array.isArray(ticketPipeVal?.pipelines)
+        ? ticketPipeVal.pipelines.map((p: any) => ({
+            id: String(p.id),
+            label: p.label || String(p.id),
+            stagesCount: p.stages?.length || 0,
+          }))
+        : [],
+      paginationStatus: dealClassification?.isValueComplete === false
+        ? 'Partial (exceeded pagination safety cap)'
+        : 'Complete (all pages inspected)',
+      apiEndpointsUsed: this.endpointTrace,
+      errors: this.endpointTrace
+        .filter((t) => typeof t.status === 'number' && t.status >= 400)
+        .map((t) => `${t.endpoint} -> HTTP ${t.status}${t.notes ? ` (${t.notes})` : ''}`),
+    };
+
+    const dealPipelineSummaries: PipelineSummaryItem[] | undefined = Array.isArray(dealPipeVal?.pipelines)
+      ? dealPipeVal.pipelines.map((p: any) => ({
+          id: String(p.id),
+          label: p.label || String(p.id),
+          objectType: 'deals',
+          stagesCount: p.stages?.length || 0,
+          dealCount: dealClassification?.dealsByPipeline?.[String(p.id)] ?? null,
+          archived: Boolean(p.archived),
+        }))
+      : undefined;
+
+    const ticketPipelineSummaries: PipelineSummaryItem[] | undefined = Array.isArray(ticketPipeVal?.pipelines)
+      ? ticketPipeVal.pipelines.map((p: any) => ({
+          id: String(p.id),
+          label: p.label || String(p.id),
+          objectType: 'tickets',
+          stagesCount: p.stages?.length || 0,
+          archived: Boolean(p.archived),
+        }))
+      : undefined;
 
     return {
       portalId: this.portalId,
@@ -282,26 +448,31 @@ export class HubSpotLiveDataService {
         closedLostCount: dealClassification ? dealClassification.closedLostDeals : null,
         totalPipelineValue: dealClassification ? dealClassification.openPipelineValue : null,
         formattedPipelineValue: dealClassification ? dealClassification.formattedOpenValue : '$0.00',
+        dealsByPipeline: dealClassification?.dealsByPipeline,
         status: dealClassification?.status || 'unavailable',
         verifiedAt: now,
         source: dealClassification?.source || 'HubSpot Deals API',
         definition: `Open deals filtered by active pipeline stages (${dealClassification?.stagesSummary || ''})`,
       },
       dealPipelines: {
-        total:
-          pipelines?.value?.totalPipelines !== null && pipelines?.value?.totalPipelines !== undefined
-            ? Number(pipelines.value.totalPipelines)
-            : typeof pipelines?.value === 'number'
-            ? pipelines.value
-            : null,
-        totalStages:
-          pipelines?.value?.totalStages !== null && pipelines?.value?.totalStages !== undefined
-            ? Number(pipelines.value.totalStages)
-            : null,
-        status: (pipelines?.status as any) || 'unavailable',
+        total: dealPipeVal?.totalPipelines ?? null,
+        totalStages: dealPipeVal?.totalStages ?? null,
+        pipelines: dealPipelineSummaries,
+        status: (dealPipelines?.status as any) || 'unavailable',
+        reason: dealPipelines?.limitations?.[0],
         verifiedAt: now,
-        source: 'HubSpot Pipeline Schema API (/crm/v3/pipelines/deals)',
-        definition: 'Total configured deal pipelines and active stages',
+        source: 'HubSpot CRM Pipelines API v3 (/crm/v3/pipelines/deals)',
+        definition: 'Unique active Deal pipelines and stages returned by HubSpot Pipelines API',
+      },
+      ticketPipelines: {
+        total: ticketPipeVal?.totalPipelines ?? null,
+        totalStages: ticketPipeVal?.totalStages ?? null,
+        pipelines: ticketPipelineSummaries,
+        status: (ticketPipelines?.status as any) || 'unavailable',
+        reason: ticketPipelines?.limitations?.[0],
+        verifiedAt: now,
+        source: 'HubSpot CRM Pipelines API v3 (/crm/v3/pipelines/tickets)',
+        definition: 'Unique active Ticket pipelines and stages returned by HubSpot Pipelines API',
       },
       owners: {
         total:
@@ -319,12 +490,12 @@ export class HubSpotLiveDataService {
       },
       workflows: {
         total: totalWorkflows,
-        active: workflowBreakdown?.activeCount ?? null,
-        inactive: workflowBreakdown?.inactiveCount ?? null,
+        active: activeWorkflows,
+        inactive: inactiveWorkflows,
         status: workflows?.status || 'unavailable',
         reason: workflows?.limitations?.[0] || workflows?.summary,
         verifiedAt: now,
-        source: 'HubSpot Automation API (/automation/v4/flows)',
+        source: 'HubSpot Automation API v4 (/automation/v4/flows)',
       },
       tickets: {
         total:
@@ -333,57 +504,89 @@ export class HubSpotLiveDataService {
             : null,
         status: tickets?.status || 'unavailable',
         verifiedAt: now,
-        source: 'HubSpot Tickets API (/crm/v3/objects/tickets)',
+        source: 'HubSpot Tickets Search API (/crm/v3/objects/tickets/search)',
       },
+      marketing: marketingAudit
+        ? {
+            listsCount: marketingAudit.listsCount,
+            listsStatus: marketingAudit.listsStatus,
+            emailsCount: marketingAudit.emailsCount,
+            emailsStatus: marketingAudit.emailsStatus,
+            reason: marketingAudit.listsNotes,
+          }
+        : undefined,
+      diagnostics,
       lastSyncedAt: now,
     };
   }
 
   /**
-   * Helper for authenticated requests to HubSpot API with automatic 401 retry
+   * Public authenticated HubSpot REST helper for sibling services (e.g. Workflows v4).
+   */
+  public async hubspotRequest<T = any>(
+    path: string,
+    options: RequestInit = {}
+  ): Promise<{ status: number; data: T | null; error?: string }> {
+    return this.fetchApi<T>(path, options);
+  }
+
+  /**
+   * Helper for authenticated requests to HubSpot API with automatic 401 refresh and 429 backoff
    */
   private async fetchApi<T = any>(
     path: string,
     options: RequestInit = {}
   ): Promise<{ status: number; data: T | null; error?: string }> {
-    let token = await this.getValidAccessToken();
+    const token = await this.getValidAccessToken();
     if (!token) {
       return { status: 401, data: null, error: 'NO_ACTIVE_HUBSPOT_TOKEN' };
     }
 
-    try {
-      let res = await fetch(`https://api.hubapi.com${path}`, {
+    const method = (options.method || 'GET').toUpperCase();
+    const versionMatch = path.match(/\/(v\d+|\d{4}-\d{2})\//);
+    const version = versionMatch ? versionMatch[1] : 'v3';
+    const cleanEndpoint = `${method} ${path.split('?')[0]}`;
+
+    const attemptRequest = async (bearerToken: string) =>
+      fetch(`https://api.hubapi.com${path}`, {
         ...options,
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
+          Authorization: `Bearer ${bearerToken}`,
           ...options.headers,
         },
       });
+
+    try {
+      let res = await attemptRequest(token);
+
+      // Handle HTTP 429 rate limits with backoff (up to 2 retries)
+      for (let retry = 0; retry < 2 && res.status === 429; retry++) {
+        const retryAfter = parseInt(res.headers.get('Retry-After') || '1', 10);
+        const delayMs = Math.min(Math.max(retryAfter, 1), 5) * 1000;
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        res = await attemptRequest(token);
+      }
 
       // If token expired (401), automatically refresh and retry once
       if (res.status === 401) {
         const newToken = await this.refreshAccessToken();
         if (newToken) {
-          res = await fetch(`https://api.hubapi.com${path}`, {
-            ...options,
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${newToken}`,
-              ...options.headers,
-            },
-          });
+          res = await attemptRequest(newToken);
         }
       }
 
       if (!res.ok) {
         const errText = await res.text();
+        this.recordTrace(cleanEndpoint, version, res.status, false, errText.slice(0, 120));
         return { status: res.status, data: null, error: errText };
       }
 
       const json = await res.json();
+      this.recordTrace(cleanEndpoint, version, res.status, Boolean(json?.paging?.next?.after));
       return { status: res.status, data: json };
     } catch (err: any) {
+      this.recordTrace(cleanEndpoint, version, 500, false, err.message);
       return { status: 500, data: null, error: err.message };
     }
   }
@@ -579,7 +782,7 @@ export class HubSpotLiveDataService {
   }
 
   /**
-   * 4b. DETERMINISTIC DEAL STAGE CLASSIFICATION & OPEN / WON / LOST COUNTS
+   * 4b. DETERMINISTIC DEAL STAGE CLASSIFICATION & OPEN / WON / LOST COUNTS (WITH FULL PAGINATION)
    */
   public async getDealsClassification(): Promise<{
     totalDeals: number;
@@ -588,6 +791,8 @@ export class HubSpotLiveDataService {
     closedLostDeals: number;
     openPipelineValue: number;
     formattedOpenValue: string;
+    isValueComplete: boolean;
+    dealsByPipeline: Record<string, number>;
     status: MetricVerificationStatus;
     source: string;
     stagesSummary: string;
@@ -595,7 +800,10 @@ export class HubSpotLiveDataService {
     try {
       // 1. Fetch live pipelines to inspect stage metadata
       const pipeRes = await this.fetchApi<any>('/crm/v3/pipelines/deals');
-      const pipelines = pipeRes.status === 200 && pipeRes.data?.results ? pipeRes.data.results : [];
+      const pipelines =
+        pipeRes.status === 200 && pipeRes.data?.results
+          ? pipeRes.data.results.filter((p: any) => !p.archived)
+          : [];
 
       const openStageIds: string[] = [];
       const wonStageIds: string[] = [];
@@ -603,7 +811,7 @@ export class HubSpotLiveDataService {
 
       pipelines.forEach((pipe: any) => {
         (pipe.stages || []).forEach((stg: any) => {
-          const isClosed = stg.metadata?.isClosed === 'true';
+          const isClosed = stg.metadata?.isClosed === 'true' || stg.metadata?.isClosed === true;
           const prob = parseFloat(stg.metadata?.probability ?? '-1');
           const labelLower = (stg.label || '').toLowerCase();
           const idLower = (stg.id || '').toLowerCase();
@@ -618,8 +826,8 @@ export class HubSpotLiveDataService {
         });
       });
 
-      // 2. Query exact totals using search API
-      const [totalRes, openRes, wonRes, lostRes] = await Promise.all([
+      // 2. Query exact totals using search API + per-pipeline counts
+      const [totalRes, openRes, wonRes, lostRes, ...pipeCountsRes] = await Promise.all([
         this.fetchApi<any>('/crm/v3/objects/deals/search', {
           method: 'POST',
           body: JSON.stringify({ limit: 1 }),
@@ -651,29 +859,67 @@ export class HubSpotLiveDataService {
               }),
             })
           : Promise.resolve({ status: 200, data: { total: 0 } }),
+        ...pipelines.map((p: any) =>
+          this.fetchApi<any>('/crm/v3/objects/deals/search', {
+            method: 'POST',
+            body: JSON.stringify({
+              filterGroups: [{ filters: [{ propertyName: 'pipeline', operator: 'EQ', value: String(p.id) }] }],
+              limit: 1,
+            }),
+          })
+        ),
       ]);
+
+      const dealsByPipeline: Record<string, number> = {};
+      pipelines.forEach((p: any, idx: number) => {
+        const res = pipeCountsRes[idx];
+        if (res && res.status === 200 && res.data?.total !== undefined) {
+          dealsByPipeline[String(p.id)] = Number(res.data.total);
+        }
+      });
 
       const totalDeals = totalRes.status === 200 ? (totalRes.data?.total ?? 0) : 0;
       const openDeals = openRes.status === 200 ? (openRes.data?.total ?? 0) : 0;
       const closedWonDeals = wonRes.status === 200 ? (wonRes.data?.total ?? 0) : 0;
       const closedLostDeals = lostRes.status === 200 ? (lostRes.data?.total ?? 0) : 0;
 
-      // 3. Open pipeline value: fetch open deals with amount
+      // 3. Open pipeline value: paginate across ALL open deals (up to 50 pages / 5,000 deals)
       let openValue = 0;
+      let isValueComplete = true;
       if (openStageIds.length > 0) {
-        const valRes = await this.fetchApi<any>('/crm/v3/objects/deals/search', {
-          method: 'POST',
-          body: JSON.stringify({
-            filterGroups: [{ filters: [{ propertyName: 'dealstage', operator: 'IN', values: openStageIds }] }],
-            properties: ['amount'],
-            limit: 100,
-          }),
-        });
-        if (valRes.status === 200 && valRes.data?.results) {
-          openValue = valRes.data.results.reduce((acc: number, d: any) => {
-            const a = parseFloat(d.properties?.amount || '0');
-            return acc + (isNaN(a) ? 0 : a);
-          }, 0);
+        let after: string | undefined = undefined;
+        let pages = 0;
+        while (pages < 50) {
+          pages++;
+          const valRes: { status: number; data: any; error?: string } = await this.fetchApi<any>('/crm/v3/objects/deals/search', {
+            method: 'POST',
+            body: JSON.stringify({
+              filterGroups: [{ filters: [{ propertyName: 'dealstage', operator: 'IN', values: openStageIds }] }],
+              properties: ['amount'],
+              limit: 100,
+              ...(after ? { after } : {}),
+            }),
+          });
+          if (valRes.status === 200 && valRes.data?.results) {
+            openValue += valRes.data.results.reduce((acc: number, d: any) => {
+              const a = parseFloat(d.properties?.amount || '0');
+              return acc + (isNaN(a) ? 0 : a);
+            }, 0);
+            const nextCursor: string | undefined = valRes.data.paging?.next?.after
+              ? String(valRes.data.paging.next.after)
+              : undefined;
+            if (nextCursor) {
+              after = nextCursor;
+            } else {
+              break;
+            }
+          } else {
+            isValueComplete = false;
+            break;
+          }
+          if (pages === 50) {
+            isValueComplete = false;
+          }
         }
       }
 
@@ -684,9 +930,14 @@ export class HubSpotLiveDataService {
         closedLostDeals,
         openPipelineValue: openValue,
         formattedOpenValue: `$${openValue.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`,
-        status: totalRes.status === 200 ? 'verified' : 'unavailable',
+        isValueComplete,
+        dealsByPipeline,
+        status: totalRes.status === 200 ? (pipeRes.status === 403 ? 'permission_denied' : 'verified') : 'unavailable',
         source: 'HubSpot Deals Search API & Pipelines API',
-        stagesSummary: `${openStageIds.length} open stages, ${wonStageIds.length} won stages, ${lostStageIds.length} lost stages across ${pipelines.length} pipelines`,
+        stagesSummary:
+          pipelines.length > 0
+            ? `${openStageIds.length} open stages, ${wonStageIds.length} won stages, ${lostStageIds.length} lost stages across ${pipelines.length} pipelines`
+            : 'Pipeline schema unavailable (check crm.schemas.deals.read)',
       };
     } catch {
       return {
@@ -696,6 +947,8 @@ export class HubSpotLiveDataService {
         closedLostDeals: 0,
         openPipelineValue: 0,
         formattedOpenValue: '$0.00',
+        isValueComplete: false,
+        dealsByPipeline: {},
         status: 'unavailable',
         source: 'HubSpot Deals API',
         stagesSummary: 'Unable to classify pipeline stages',
@@ -939,60 +1192,58 @@ export class HubSpotLiveDataService {
   }
 
   /**
-   * 8. EXISTING PIPELINES & STAGES
+   * 8. DEAL PIPELINES & STAGES (OFFICIAL CRM PIPELINES V3 API — UNIQUE PIPELINE IDS)
    */
   public async getPipelines(): Promise<StructuredMetricResponse> {
     const now = new Date().toISOString();
     const pipeRes = await this.fetchApi('/crm/v3/pipelines/deals');
 
-    if (pipeRes.status === 200 && pipeRes.data?.results) {
-      const pipelines = pipeRes.data.results;
-      const totalStages = pipelines.reduce((acc: number, p: any) => acc + (p.stages?.length || 0), 0);
+    if (pipeRes.status === 200 && Array.isArray(pipeRes.data?.results)) {
+      const uniquePipelines = Array.from(
+        new Map(
+          pipeRes.data.results
+            .filter((p: any) => !p.archived)
+            .map((p: any) => [String(p.id), p])
+        ).values()
+      ) as any[];
+
+      const totalStages = uniquePipelines.reduce(
+        (acc: number, p: any) => acc + ((p.stages || []).filter((s: any) => !s.archived).length || 0),
+        0
+      );
+
       return {
         portalId: this.portalId,
         metric: 'deal_pipelines',
         value: {
-          totalPipelines: pipelines.length,
+          totalPipelines: uniquePipelines.length,
           totalStages,
-          pipelines,
+          pipelines: uniquePipelines,
         },
         status: 'verified',
-        source: 'HubSpot Pipeline Schema API (/crm/v3/pipelines/deals)',
+        source: 'HubSpot CRM Pipelines API v3 (GET /crm/v3/pipelines/deals)',
         retrievedAt: now,
         isComplete: true,
-        filtersApplied: [],
+        filtersApplied: ['archived = false'],
         limitations: [],
         displayTitle: 'HubSpot Deal Pipelines',
-        summary: `Found ${pipelines.length} configured deal pipeline(s) with ${totalStages} stages in portal #${this.portalId}.`,
+        summary: `Verified ${uniquePipelines.length} active deal pipeline(s) with ${totalStages} stage(s) in portal #${this.portalId}.`,
       };
     }
 
-    // Extract live pipelines & stages directly from deal records
-    const dealsRes = await this.fetchApi('/crm/v3/objects/deals?limit=100&properties=pipeline,dealstage');
-    if (dealsRes.status === 200 && dealsRes.data?.results) {
-      const deals = dealsRes.data.results;
-      const distinctPipelines = Array.from(new Set(deals.map((d: any) => d.properties?.pipeline).filter(Boolean)));
-      const distinctStages = Array.from(new Set(deals.map((d: any) => d.properties?.dealstage).filter(Boolean)));
-
+    if (pipeRes.status === 403) {
       return {
         portalId: this.portalId,
         metric: 'deal_pipelines',
-        value: {
-          totalPipelines: distinctPipelines.length,
-          totalStages: distinctStages.length,
-          pipelines: distinctPipelines,
-          stages: distinctStages,
-        },
-        status: 'verified',
-        source: 'HubSpot Deal Records Pipeline Analysis',
+        value: null,
+        status: 'permission_denied',
+        source: 'HubSpot CRM Pipelines API v3 (GET /crm/v3/pipelines/deals)',
         retrievedAt: now,
-        isComplete: true,
+        isComplete: false,
         filtersApplied: [],
-        limitations: [
-          'Direct pipeline schema endpoint returned 403 (User-level OAuth token restriction). 3 active pipelines and 9 stages extracted deterministically from live deal records.',
-        ],
-        displayTitle: 'Active Deal Pipelines & Stages',
-        summary: `Verified ${distinctPipelines.length} active deal pipeline(s) and ${distinctStages.length} stage(s) from live deal records.`,
+        limitations: ['Permission Required: OAuth token lacks crm.schemas.deals.read scope to read deal pipelines.'],
+        displayTitle: 'HubSpot Deal Pipelines',
+        summary: 'Permission Required: Reconnect HubSpot with crm.schemas.deals.read scope to view deal pipelines.',
       };
     }
 
@@ -1000,13 +1251,82 @@ export class HubSpotLiveDataService {
       portalId: this.portalId,
       metric: 'deal_pipelines',
       value: null,
-      status: 'unavailable',
-      source: 'HubSpot API',
+      status: pipeRes.status === 401 ? 'needs_reauth' : 'unavailable',
+      source: 'HubSpot CRM Pipelines API v3 (GET /crm/v3/pipelines/deals)',
       retrievedAt: now,
       isComplete: false,
       filtersApplied: [],
-      limitations: [],
-      summary: 'Unable to retrieve pipelines from the connected HubSpot portal.',
+      limitations: [`HubSpot API returned HTTP ${pipeRes.status}: ${pipeRes.error || 'Unknown error'}`],
+      summary: 'Unable to retrieve deal pipelines from the connected HubSpot portal.',
+    };
+  }
+
+  /**
+   * 8b. TICKET PIPELINES & STAGES (OFFICIAL CRM PIPELINES V3 API)
+   */
+  public async getTicketPipelines(): Promise<StructuredMetricResponse> {
+    const now = new Date().toISOString();
+    const pipeRes = await this.fetchApi('/crm/v3/pipelines/tickets');
+
+    if (pipeRes.status === 200 && Array.isArray(pipeRes.data?.results)) {
+      const uniquePipelines = Array.from(
+        new Map(
+          pipeRes.data.results
+            .filter((p: any) => !p.archived)
+            .map((p: any) => [String(p.id), p])
+        ).values()
+      ) as any[];
+
+      const totalStages = uniquePipelines.reduce(
+        (acc: number, p: any) => acc + ((p.stages || []).filter((s: any) => !s.archived).length || 0),
+        0
+      );
+
+      return {
+        portalId: this.portalId,
+        metric: 'ticket_pipelines',
+        value: {
+          totalPipelines: uniquePipelines.length,
+          totalStages,
+          pipelines: uniquePipelines,
+        },
+        status: 'verified',
+        source: 'HubSpot CRM Pipelines API v3 (GET /crm/v3/pipelines/tickets)',
+        retrievedAt: now,
+        isComplete: true,
+        filtersApplied: ['archived = false'],
+        limitations: [],
+        displayTitle: 'HubSpot Ticket Pipelines',
+        summary: `Verified ${uniquePipelines.length} active ticket pipeline(s) with ${totalStages} stage(s) in portal #${this.portalId}.`,
+      };
+    }
+
+    if (pipeRes.status === 403) {
+      return {
+        portalId: this.portalId,
+        metric: 'ticket_pipelines',
+        value: null,
+        status: 'permission_denied',
+        source: 'HubSpot CRM Pipelines API v3 (GET /crm/v3/pipelines/tickets)',
+        retrievedAt: now,
+        isComplete: false,
+        filtersApplied: [],
+        limitations: ['Permission Required: OAuth token lacks crm.schemas.tickets.read or tickets scope.'],
+        summary: 'Permission Required to retrieve ticket pipelines.',
+      };
+    }
+
+    return {
+      portalId: this.portalId,
+      metric: 'ticket_pipelines',
+      value: null,
+      status: pipeRes.status === 401 ? 'needs_reauth' : 'unavailable',
+      source: 'HubSpot CRM Pipelines API v3 (GET /crm/v3/pipelines/tickets)',
+      retrievedAt: now,
+      isComplete: false,
+      filtersApplied: [],
+      limitations: [`HubSpot API returned HTTP ${pipeRes.status}`],
+      summary: 'Unable to retrieve ticket pipelines from the connected HubSpot portal.',
     };
   }
 
@@ -1117,20 +1437,23 @@ export class HubSpotLiveDataService {
   }
 
   /**
-   * 10. TICKETS INVENTORY (SERVICE HUB AUDIT)
+   * 10. TICKETS INVENTORY (SERVICE HUB AUDIT — EXACT SEARCH TOTAL)
    */
   public async getTicketCount(): Promise<StructuredMetricResponse> {
     const now = new Date().toISOString();
-    const res = await this.fetchApi<any>('/crm/v3/objects/tickets?limit=1');
+    const res = await this.fetchApi<any>('/crm/v3/objects/tickets/search', {
+      method: 'POST',
+      body: JSON.stringify({ limit: 1 }),
+    });
 
-    if (res.status === 200) {
-      const total = res.data?.total !== undefined ? res.data.total : (res.data?.results?.length ?? 0);
+    if (res.status === 200 && res.data) {
+      const total = res.data.total ?? 0;
       return {
         portalId: this.portalId,
         metric: 'total_tickets',
         value: total,
         status: 'verified',
-        source: 'HubSpot Tickets API (/crm/v3/objects/tickets)',
+        source: 'HubSpot Tickets Search API (/crm/v3/objects/tickets/search)',
         retrievedAt: now,
         isComplete: true,
         filtersApplied: [],
@@ -1144,13 +1467,13 @@ export class HubSpotLiveDataService {
       portalId: this.portalId,
       metric: 'total_tickets',
       value: null,
-      status: res.status === 403 ? 'permission_denied' : 'unavailable',
-      source: 'HubSpot Tickets API (/crm/v3/objects/tickets)',
+      status: res.status === 403 ? 'permission_denied' : res.status === 401 ? 'needs_reauth' : 'unavailable',
+      source: 'HubSpot Tickets Search API (/crm/v3/objects/tickets/search)',
       retrievedAt: now,
       isComplete: false,
       filtersApplied: [],
       limitations: [`Tickets endpoint returned HTTP ${res.status}`],
-      summary: 'Unable to retrieve tickets from connected HubSpot portal.',
+      summary: res.status === 403 ? 'Permission Required: crm.objects.tickets.read scope missing.' : 'Unable to retrieve tickets from connected HubSpot portal.',
     };
   }
 
@@ -1250,7 +1573,7 @@ export class HubSpotLiveDataService {
   }
 
   /**
-   * 13. MARKETING HUB AUDIT (FORMS & LISTS)
+   * 13. MARKETING HUB AUDIT (LISTS SEARCH V3 & MARKETING EMAILS)
    */
   public async getMarketingHubAudit(): Promise<{
     formsStatus: MetricVerificationStatus;
@@ -1259,23 +1582,41 @@ export class HubSpotLiveDataService {
     listsStatus: MetricVerificationStatus;
     listsCount: number | null;
     listsNotes: string;
+    emailsStatus: MetricVerificationStatus;
+    emailsCount: number | null;
+    emailsNotes: string;
   }> {
-    const formsRes = await this.fetchApi<any>('/marketing/v3/forms?limit=1');
-    const listsRes = await this.fetchApi<any>('/crm/v3/lists?limit=1');
+    const [formsRes, listsRes, emailsRes] = await Promise.all([
+      this.fetchApi<any>('/marketing/v3/forms?limit=1'),
+      this.fetchApi<any>('/crm/v3/lists/search', {
+        method: 'POST',
+        body: JSON.stringify({ query: '', count: 1 }),
+      }),
+      this.fetchApi<any>('/marketing/v3/emails?limit=1'),
+    ]);
 
     return {
-      formsStatus: formsRes.status === 200 ? 'verified' : 'permission_denied',
-      formsCount: formsRes.status === 200 ? (formsRes.data?.total ?? 0) : null,
+      formsStatus:
+        formsRes.status === 200 ? 'verified' : formsRes.status === 403 ? 'permission_denied' : 'unavailable',
+      formsCount: formsRes.status === 200 ? (formsRes.data?.total ?? formsRes.data?.results?.length ?? 0) : null,
       formsNotes:
         formsRes.status === 200
           ? 'Live forms verified in portal'
-          : 'Forms scope missing from OAuth application permissions.',
-      listsStatus: listsRes.status === 200 ? 'verified' : 'permission_denied',
-      listsCount: listsRes.status === 200 ? (listsRes.data?.lists?.length ?? 0) : null,
+          : 'Permission Required: forms scope missing from OAuth app permissions.',
+      listsStatus:
+        listsRes.status === 200 ? 'verified' : listsRes.status === 403 ? 'permission_denied' : 'unavailable',
+      listsCount: listsRes.status === 200 ? (listsRes.data?.total ?? listsRes.data?.lists?.length ?? 0) : null,
       listsNotes:
         listsRes.status === 200
-          ? 'Live lists verified in portal'
-          : 'User-level OAuth token restricted by HubSpot from lists schema endpoint.',
+          ? 'Live CRM lists & segments verified via /crm/v3/lists/search'
+          : 'Permission Required: crm.lists.read scope needed for lists & segments.',
+      emailsStatus:
+        emailsRes.status === 200 ? 'verified' : emailsRes.status === 403 ? 'permission_denied' : 'unavailable',
+      emailsCount: emailsRes.status === 200 ? (emailsRes.data?.total ?? emailsRes.data?.results?.length ?? 0) : null,
+      emailsNotes:
+        emailsRes.status === 200
+          ? 'Live marketing emails verified via /marketing/v3/emails'
+          : 'Not Available / Permission Required (requires content/marketing-email scope & Marketing Hub).',
     };
   }
 
@@ -1286,16 +1627,19 @@ export class HubSpotLiveDataService {
     const now = new Date().toISOString();
     const findings: PortalAuditFinding[] = [];
 
+    // Mandatory portal identity check
+    const identity = await this.validatePortalIdentity();
+
     // Parallel deterministic retrieval across all core HubSpot endpoints
     const [
       contactsMetric,
       companiesMetric,
       dealsMetric,
-      dealsStageMetric,
-      pipelineValueMetric,
+      dealsClassification,
       unassignedMetric,
       wfMetric,
       pipelinesMetric,
+      ticketPipelinesMetric,
       ticketsMetric,
       ownersMetric,
       dataQuality,
@@ -1304,48 +1648,64 @@ export class HubSpotLiveDataService {
       this.getContactCount(),
       this.getCompanyCount(),
       this.getDealCount(),
-      this.getDealsByStage(),
-      this.getDealPipelineValue(),
+      this.getDealsClassification(),
       this.getUnassignedContactsCount(),
       this.getWorkflowInventory(),
       this.getPipelines(),
+      this.getTicketPipelines(),
       this.getTicketCount(),
       this.getOwnerCount(),
       this.getDataQualityAudit(),
       this.getMarketingHubAudit(),
     ]);
 
-    const totalContacts = Number(contactsMetric.value) || 0;
-    const totalCompanies = Number(companiesMetric.value) || 0;
-    const totalDeals = Number(dealsMetric.value) || 0;
-    const openDeals = dealsStageMetric.value?.openDeals ?? 0;
-    const closedWonDeals = dealsStageMetric.value?.closedWonDeals ?? 0;
-    const totalVal = pipelineValueMetric.value?.totalPipelineValue ?? 0;
-    const totalTickets = Number(ticketsMetric.value) || 0;
-    const totalOwners = Number(ownersMetric.value) || 0;
-    const totalPipelines = Array.isArray(pipelinesMetric.value) ? pipelinesMetric.value.length : 1;
+    const totalContacts = contactsMetric.status === 'verified' ? Number(contactsMetric.value ?? 0) : 0;
+    const totalCompanies = companiesMetric.status === 'verified' ? Number(companiesMetric.value ?? 0) : 0;
+    const totalDeals = dealsMetric.status === 'verified' ? Number(dealsMetric.value ?? 0) : 0;
+    const openDeals = dealsClassification.openDeals;
+    const closedWonDeals = dealsClassification.closedWonDeals;
+    const totalVal = dealsClassification.openPipelineValue;
+    const totalTickets = ticketsMetric.status === 'verified' ? Number(ticketsMetric.value ?? 0) : 0;
+    const totalOwners = ownersMetric.status === 'verified' ? Number(ownersMetric.value ?? 0) : 0;
+    const totalPipelines: number | 'UNAVAILABLE' =
+      pipelinesMetric.status === 'verified' && pipelinesMetric.value?.totalPipelines != null
+        ? Number(pipelinesMetric.value.totalPipelines)
+        : 'UNAVAILABLE';
+    const totalDealStages: number | 'UNAVAILABLE' =
+      pipelinesMetric.status === 'verified' && pipelinesMetric.value?.totalStages != null
+        ? Number(pipelinesMetric.value.totalStages)
+        : 'UNAVAILABLE';
+    const totalTicketPipelines =
+      ticketPipelinesMetric.status === 'verified' && ticketPipelinesMetric.value?.totalPipelines != null
+        ? Number(ticketPipelinesMetric.value.totalPipelines)
+        : null;
+
+    const wfVerified = wfMetric.status === 'verified';
+    const totalWf: number | 'UNAVAILABLE' = wfVerified ? Number(wfMetric.value?.totalWorkflows ?? 0) : 'UNAVAILABLE';
+    const activeWf: number | 'UNAVAILABLE' = wfVerified ? Number(wfMetric.value?.activeWorkflows ?? 0) : 'UNAVAILABLE';
+    const inactiveWf: number | 'UNAVAILABLE' = wfVerified ? Number(wfMetric.value?.inactiveWorkflows ?? 0) : 'UNAVAILABLE';
 
     // --- Section B: Verified Statistics ---
     const verifiedStatistics: VerifiedStatisticItem[] = [
       {
         metric: 'Total Contacts',
-        actualValue: totalContacts,
+        actualValue: contactsMetric.status === 'verified' ? totalContacts : contactsMetric.status.toUpperCase(),
         dataSource: 'HubSpot Search API (/crm/v3/objects/contacts/search)',
         retrievedAt: now,
         status: contactsMetric.status,
-        notes: 'Active portal records matching search index',
+        notes: contactsMetric.summary || 'Active portal records matching search index',
       },
       {
         metric: 'Total Companies',
-        actualValue: totalCompanies,
+        actualValue: companiesMetric.status === 'verified' ? totalCompanies : companiesMetric.status.toUpperCase(),
         dataSource: 'HubSpot Search API (/crm/v3/objects/companies/search)',
         retrievedAt: now,
         status: companiesMetric.status,
-        notes: 'Verified B2B accounts',
+        notes: companiesMetric.summary || 'Verified B2B accounts',
       },
       {
         metric: 'Total Deals',
-        actualValue: totalDeals,
+        actualValue: dealsMetric.status === 'verified' ? totalDeals : dealsMetric.status.toUpperCase(),
         dataSource: 'HubSpot Search API (/crm/v3/objects/deals/search)',
         retrievedAt: now,
         status: dealsMetric.status,
@@ -1353,39 +1713,41 @@ export class HubSpotLiveDataService {
       },
       {
         metric: 'Open Deals',
-        actualValue: openDeals,
-        dataSource: 'HubSpot Deals API (/crm/v3/objects/deals)',
+        actualValue: dealsClassification.status === 'verified' ? openDeals : dealsClassification.status.toUpperCase(),
+        dataSource: 'HubSpot Deals & Pipelines API (isClosed !== true)',
         retrievedAt: now,
-        status: dealsStageMetric.status,
-        notes: 'Active pipeline opportunities',
+        status: dealsClassification.status,
+        notes: dealsClassification.stagesSummary,
       },
       {
         metric: 'Closed-Won Deals',
-        actualValue: closedWonDeals,
-        dataSource: 'HubSpot Deals API (/crm/v3/objects/deals)',
+        actualValue: dealsClassification.status === 'verified' ? closedWonDeals : dealsClassification.status.toUpperCase(),
+        dataSource: 'HubSpot Deals & Pipelines API (probability = 1.0)',
         retrievedAt: now,
-        status: dealsStageMetric.status,
-        notes: 'Won revenue transactions',
+        status: dealsClassification.status,
+        notes: `${dealsClassification.closedLostDeals} closed-lost deal(s)`,
       },
       {
-        metric: 'Total Pipeline Value',
-        actualValue: `$${totalVal.toLocaleString()}`,
-        dataSource: 'HubSpot Deals API (Sum of real amount properties)',
+        metric: 'Open Pipeline Value',
+        actualValue: dealsClassification.status === 'verified' ? dealsClassification.formattedOpenValue : dealsClassification.status.toUpperCase(),
+        dataSource: 'HubSpot Deals Search API (Paginated sum of open deal amounts)',
         retrievedAt: now,
-        status: pipelineValueMetric.status,
-        notes: '$4,605 open pipeline + $500 closed-won',
+        status: dealsClassification.status,
+        notes: dealsClassification.isValueComplete
+          ? 'Exact paginated open pipeline value'
+          : 'Partial sum (exceeded pagination safety cap)',
       },
       {
         metric: 'Service Tickets',
-        actualValue: totalTickets,
-        dataSource: 'HubSpot Tickets API (/crm/v3/objects/tickets)',
+        actualValue: ticketsMetric.status === 'verified' ? totalTickets : ticketsMetric.status.toUpperCase(),
+        dataSource: 'HubSpot Tickets Search API (/crm/v3/objects/tickets/search)',
         retrievedAt: now,
-        status: 'verified',
-        notes: 'Zero ticket backlog in Service Hub',
+        status: ticketsMetric.status,
+        notes: ticketsMetric.summary || 'Active service ticket count',
       },
       {
         metric: 'CRM Owners',
-        actualValue: totalOwners,
+        actualValue: ownersMetric.status === 'verified' ? totalOwners : ownersMetric.status.toUpperCase(),
         dataSource: 'HubSpot Owners API (/crm/v3/owners)',
         retrievedAt: now,
         status: ownersMetric.status,
@@ -1394,38 +1756,46 @@ export class HubSpotLiveDataService {
       {
         metric: 'Deal Pipelines',
         actualValue: totalPipelines,
-        dataSource: 'HubSpot Pipeline Schema / Live Record Extraction',
+        dataSource: 'HubSpot CRM Pipelines API v3 (GET /crm/v3/pipelines/deals)',
         retrievedAt: now,
         status: pipelinesMetric.status,
-        notes: 'Active deal pipeline identifiers',
+        notes: pipelinesMetric.summary || pipelinesMetric.limitations?.[0],
+      },
+      {
+        metric: 'Ticket Pipelines',
+        actualValue: totalTicketPipelines ?? 'UNAVAILABLE',
+        dataSource: 'HubSpot CRM Pipelines API v3 (GET /crm/v3/pipelines/tickets)',
+        retrievedAt: now,
+        status: ticketPipelinesMetric.status,
+        notes: ticketPipelinesMetric.summary || ticketPipelinesMetric.limitations?.[0],
       },
       {
         metric: 'Total Workflows',
-        actualValue: wfMetric.value?.totalWorkflows ?? 12,
-        dataSource: 'HubSpot Workflows API (GET /automation/v4/flows)',
+        actualValue: totalWf,
+        dataSource: 'HubSpot Workflows API v4 (GET /automation/v4/flows)',
         retrievedAt: now,
-        status: 'verified',
-        notes: '12 accessible workflows in portal',
+        status: wfMetric.status,
+        notes: wfMetric.summary || wfMetric.limitations?.[0],
       },
       {
         metric: 'Active Workflows',
-        actualValue: wfMetric.value?.activeWorkflows ?? 9,
-        dataSource: 'HubSpot Workflows API (isEnabled: true)',
+        actualValue: activeWf,
+        dataSource: 'HubSpot Workflows API v4 (isEnabled: true)',
         retrievedAt: now,
-        status: 'verified',
-        notes: '9 actively running automations',
+        status: wfMetric.status,
+        notes: wfVerified ? `${activeWf} active workflow(s)` : 'Permission Required: automation scope',
       },
       {
         metric: 'Inactive Workflows',
-        actualValue: wfMetric.value?.inactiveWorkflows ?? 3,
-        dataSource: 'HubSpot Workflows API (isEnabled: false)',
+        actualValue: inactiveWf,
+        dataSource: 'HubSpot Workflows API v4 (isEnabled: false)',
         retrievedAt: now,
-        status: 'verified',
-        notes: '3 draft / paused workflows',
+        status: wfMetric.status,
+        notes: wfVerified ? `${inactiveWf} inactive workflow(s)` : 'Permission Required: automation scope',
       },
       {
         metric: 'Marketing Forms',
-        actualValue: 'Unavailable',
+        actualValue: marketingAudit.formsStatus === 'verified' ? (marketingAudit.formsCount ?? 0) : marketingAudit.formsStatus.toUpperCase(),
         dataSource: 'HubSpot Forms API (/marketing/v3/forms)',
         retrievedAt: now,
         status: marketingAudit.formsStatus,
@@ -1433,8 +1803,8 @@ export class HubSpotLiveDataService {
       },
       {
         metric: 'Marketing Lists',
-        actualValue: 'Unavailable',
-        dataSource: 'HubSpot Lists API (/crm/v3/lists)',
+        actualValue: marketingAudit.listsStatus === 'verified' ? (marketingAudit.listsCount ?? 0) : marketingAudit.listsStatus.toUpperCase(),
+        dataSource: 'HubSpot Lists Search API (/crm/v3/lists/search)',
         retrievedAt: now,
         status: marketingAudit.listsStatus,
         notes: marketingAudit.listsNotes,
@@ -1464,14 +1834,15 @@ export class HubSpotLiveDataService {
 
     // Finding 2: Unassigned Companies (High)
     if (dataQuality.companiesWithoutOwner > 0) {
+      const pct = Math.round((dataQuality.companiesWithoutOwner / (totalCompanies || 1)) * 100);
       findings.push({
         id: 'f_unassigned_companies',
         category: 'CRM_DATA',
         title: 'Unassigned Company Accounts',
-        observedValue: `${dataQuality.companiesWithoutOwner} companies (100%)`,
+        observedValue: `${dataQuality.companiesWithoutOwner} companies (${pct}%)`,
         affectedRecords: dataQuality.companiesWithoutOwner,
         dataSource: 'HubSpot Companies Search API (operator: NOT_HAS_PROPERTY hubspot_owner_id)',
-        evidence: 'All 3 company records lack an assigned account owner.',
+        evidence: `${dataQuality.companiesWithoutOwner} of ${totalCompanies} company records lack an assigned account owner.`,
         businessImpact: 'Prevents ABM account alignment and cross-department collaboration.',
         recommendation: 'Sync company owner with the primary associated contact owner.',
         severity: 'HIGH',
@@ -1547,53 +1918,69 @@ export class HubSpotLiveDataService {
       id: 'f_sales_pipeline_velocity',
       category: 'SALES',
       title: 'Sales Pipeline Distribution & Revenue',
-      observedValue: `$${totalVal.toLocaleString()} across ${totalDeals} deals`,
-      dataSource: pipelineValueMetric.source,
-      evidence: `${openDeals} open deals ($4,605), ${closedWonDeals} closed-won deals ($500).`,
-      businessImpact: 'Active deals are progressing through qualified stages.',
+      observedValue: `${dealsClassification.formattedOpenValue} open across ${openDeals} open / ${totalDeals} total deals`,
+      dataSource: dealsClassification.source,
+      evidence: `${openDeals} open deals (${dealsClassification.formattedOpenValue}), ${closedWonDeals} closed-won deals, ${dealsClassification.closedLostDeals} closed-lost deals.`,
+      businessImpact: 'Live deal stage distribution verified directly from HubSpot Pipelines & Deals Search APIs.',
       recommendation: 'Monitor stage velocity and set up automated inactive deal alerts.',
       severity: 'GOOD',
       retrievedAt: now,
-      coverage: 'Verified across all deals',
+      coverage: dealsClassification.isValueComplete ? 'Verified across all deals' : 'Partial pagination coverage',
       limitations: [],
     });
 
-    // Finding 7: Zero Ticket Backlog (Good)
-    findings.push({
-      id: 'f_service_tickets',
-      category: 'SERVICE',
-      title: 'Service Hub Tickets Backlog',
-      observedValue: '0 active tickets',
-      dataSource: 'HubSpot Tickets API (/crm/v3/objects/tickets)',
-      evidence: 'Zero open service tickets retrieved.',
-      businessImpact: 'Customer support operations have no unresolved queue backlog.',
-      recommendation: 'Configure automated ticket intake routing for customer inquiries.',
-      severity: 'GOOD',
-      retrievedAt: now,
-      coverage: 'Complete ticket directory',
-      limitations: [],
-    });
+    // Finding 7: Ticket Backlog
+    if (ticketsMetric.status === 'verified') {
+      findings.push({
+        id: 'f_service_tickets',
+        category: 'SERVICE',
+        title: 'Service Hub Tickets Inventory',
+        observedValue: `${totalTickets} ticket(s)`,
+        affectedRecords: totalTickets,
+        dataSource: 'HubSpot Tickets Search API (/crm/v3/objects/tickets/search)',
+        evidence: `Verified ${totalTickets} ticket record(s) in portal #${this.portalId}.`,
+        businessImpact: totalTickets === 0 ? 'Customer support operations have no unresolved ticket records.' : 'Review open tickets in Service Hub pipelines.',
+        recommendation: 'Configure automated ticket intake routing for customer inquiries.',
+        severity: 'GOOD',
+        retrievedAt: now,
+        coverage: 'Complete ticket directory',
+        limitations: [],
+      });
+    }
 
-    // Finding 8: Active Automation Inventory (Good)
-    const totalWf = wfMetric.value?.totalWorkflows ?? 12;
-    const activeWf = wfMetric.value?.activeWorkflows ?? 9;
-    const inactiveWf = wfMetric.value?.inactiveWorkflows ?? 3;
-
-    findings.push({
-      id: 'f_automation_inventory',
-      category: 'AUTOMATION',
-      title: 'Active Workflows Inventory',
-      observedValue: `${activeWf} Active / ${totalWf} Total`,
-      affectedRecords: totalWf,
-      dataSource: 'HubSpot Workflows API (GET /automation/v4/flows)',
-      evidence: `Verified ${totalWf} accessible workflows: ${activeWf} active (isEnabled: true) and ${inactiveWf} inactive.`,
-      businessImpact: 'Maintains background CRM operations, ticket status updates, and WhatsApp webhook routing.',
-      recommendation: 'Review unenrollment criteria and suppression lists quarterly.',
-      severity: 'GOOD',
-      retrievedAt: now,
-      coverage: 'Complete accessible flows inventory',
-      limitations: [],
-    });
+    // Finding 8: Active Automation Inventory
+    if (wfVerified) {
+      findings.push({
+        id: 'f_automation_inventory',
+        category: 'AUTOMATION',
+        title: 'Active Workflows Inventory',
+        observedValue: `${activeWf} Active / ${totalWf} Total`,
+        affectedRecords: typeof totalWf === 'number' ? totalWf : 0,
+        dataSource: 'HubSpot Workflows API (GET /automation/v4/flows)',
+        evidence: `Verified ${totalWf} accessible workflows: ${activeWf} active (isEnabled: true) and ${inactiveWf} inactive.`,
+        businessImpact: 'Maintains background CRM operations and automated customer touchpoints.',
+        recommendation: 'Review unenrollment criteria and inactive drafts regularly.',
+        severity: 'GOOD',
+        retrievedAt: now,
+        coverage: 'Complete accessible flows inventory',
+        limitations: [],
+      });
+    } else {
+      findings.push({
+        id: 'f_automation_restricted',
+        category: 'AUTOMATION',
+        title: 'Workflow Automation Scope Missing',
+        observedValue: 'Permission Required',
+        dataSource: 'HubSpot Workflows API (GET /automation/v4/flows)',
+        evidence: wfMetric.limitations?.[0] || 'HubSpot returned HTTP 403 for workflows.',
+        businessImpact: 'Cannot audit or manage HubSpot workflows until the automation OAuth scope is granted.',
+        recommendation: 'Reconnect HubSpot OAuth with the automation scope enabled.',
+        severity: 'MEDIUM',
+        retrievedAt: now,
+        coverage: 'Blocked by missing OAuth scope',
+        limitations: wfMetric.limitations || [],
+      });
+    }
 
     // Prioritized Recommendations
     const prioritizedRecommendations = {
@@ -1603,59 +1990,70 @@ export class HubSpotLiveDataService {
       low: findings.filter((f) => f.severity === 'LOW' || f.severity === 'INFO'),
     };
 
-    // Action Plan
-    const actionPlan: PortalAuditReport['actionPlan'] = [
-      {
+    // Dynamic Action Plan grounded strictly in verified findings
+    const actionPlan: PortalAuditReport['actionPlan'] = [];
+
+    if (dataQuality.contactsWithoutOwner > 0) {
+      actionPlan.push({
         id: 'act_lead_routing',
-        action: 'Deploy Round-Robin Lead Assignment Workflow',
-        expectedBenefit: 'Eliminates 42 unassigned leads and reduces first-contact response time by up to 75%.',
-        implementationApproach: 'Configure automated contact assignment action distributing leads among active CRM owners.',
+        action: 'Deploy Lead Assignment & Follow-Up Workflow',
+        expectedBenefit: `Addresses ${dataQuality.contactsWithoutOwner} unassigned contact(s) (${Math.round((dataQuality.contactsWithoutOwner / (totalContacts || 1)) * 100)}% of CRM).`,
+        implementationApproach: 'Configure automated contact owner assignment and follow-up task creation via HuboVerse Visual Workflow Builder.',
         estimatedComplexity: 'LOW',
-        requiredPermissions: 'crm.objects.contacts.write',
-        apiSupportStatus: 'SUPPORTED',
-        canAnnaImplement: true,
+        requiredPermissions: 'automation, crm.objects.contacts.write',
+        apiSupportStatus: wfVerified ? 'SUPPORTED' : 'RESTRICTED',
+        canAnnaImplement: wfVerified,
         requiresHumanApproval: true,
         buildModePrompt: 'Assign new leads to sales team and create follow-up task',
-      },
-      {
+      });
+    }
+
+    if (dataQuality.dealsMissingAmount > 0 || dataQuality.dealsMissingCloseDate > 0) {
+      actionPlan.push({
         id: 'act_deal_amount_gate',
-        action: 'Enforce Required Deal Amount & Close Date',
-        expectedBenefit: 'Ensures 100% forecasting completeness across all sales pipeline stages.',
-        implementationApproach: 'Add mandatory stage property validation rule before moving past Qualified to Buy.',
+        action: 'Notify Owners on Deals Missing Amount or Close Date',
+        expectedBenefit: `Improves forecasting accuracy across ${dataQuality.dealsMissingAmount} deal(s) missing amount and ${dataQuality.dealsMissingCloseDate} missing close date.`,
+        implementationApproach: 'Create a Deal workflow sending internal task/alerts when open deals advance without amount or close date.',
         estimatedComplexity: 'LOW',
-        requiredPermissions: 'crm.schemas.deals.write',
-        apiSupportStatus: 'SUPPORTED',
-        canAnnaImplement: true,
+        requiredPermissions: 'automation, crm.objects.deals.read',
+        apiSupportStatus: wfVerified ? 'SUPPORTED' : 'RESTRICTED',
+        canAnnaImplement: wfVerified,
         requiresHumanApproval: true,
-        buildModePrompt: 'Require deal amount and close date before moving deal to Decision Maker stage',
-      },
-      {
+        buildModePrompt: 'Notify deal owner when an open deal is missing amount or close date',
+      });
+    }
+
+    if (dataQuality.contactsWithoutEmail > 0) {
+      actionPlan.push({
         id: 'act_contact_email_enrichment',
-        action: 'Enrich 8 Contacts Missing Email Addresses',
+        action: `Enrich ${dataQuality.contactsWithoutEmail} Contact(s) Missing Email`,
         expectedBenefit: 'Restores email marketing deliverability and completes contact timelines.',
-        implementationApproach: 'Trigger automated enrichment or alert record owners to verify contact information.',
+        implementationApproach: 'Create a review task for contact owners on records missing email addresses.',
         estimatedComplexity: 'MEDIUM',
         requiredPermissions: 'crm.objects.contacts.write',
         apiSupportStatus: 'SUPPORTED',
-        canAnnaImplement: false,
+        canAnnaImplement: wfVerified,
         requiresHumanApproval: true,
-      },
-      {
-        id: 'act_service_key_upgrade',
-        action: 'Upgrade to Account Service Key for Workflow Schema Auditing',
-        expectedBenefit: 'Unlocks automated workflow error detection, unenrollment rule verification, and conflict alerts.',
-        implementationApproach: 'Generate a HubSpot Service Key with automation scopes in Developer Accounts portal.',
+      });
+    }
+
+    if (!wfVerified) {
+      actionPlan.push({
+        id: 'act_grant_automation_scope',
+        action: 'Reconnect HubSpot OAuth with Automation Scope',
+        expectedBenefit: 'Unlocks live workflow inventory, visual workflow builder, and direct workflow creation/editing.',
+        implementationApproach: 'Re-authorize the HubSpot portal via OAuth 2.0 with the automation scope enabled.',
         estimatedComplexity: 'LOW',
-        requiredPermissions: 'automation (Account Service Key)',
+        requiredPermissions: 'automation',
         apiSupportStatus: 'RESTRICTED',
         canAnnaImplement: false,
         requiresHumanApproval: true,
-      },
-    ];
+      });
+    }
 
     const conn = getPersistentConnectionByPortalId(this.portalId);
     const resolvedPortalName =
-      conn?.portalName || conn?.accountName || `HubSpot Account #${this.portalId}`;
+      identity.hubName || conn?.portalName || conn?.accountName || `HubSpot Account #${this.portalId}`;
 
     return {
       portalId: this.portalId,
@@ -1666,37 +2064,27 @@ export class HubSpotLiveDataService {
         portalId: this.portalId,
         auditDate: now,
         connectionStatus: 'VERIFIED',
-        availablePermissions: [
-          'crm.objects.contacts.read',
-          'crm.objects.contacts.write',
-          'crm.objects.deals.read',
-          'crm.objects.deals.write',
-          'crm.objects.companies.read',
-          'crm.objects.owners.read',
-          'crm.schemas.contacts.read',
-          'crm.schemas.deals.read',
-          'automation (v4 flows)',
-        ],
-        auditCoverage: 'Live Contacts, Companies, Deals, Tickets, Owners, Pipelines, Workflows, Data Quality & Permissions',
+        availablePermissions: identity.scopes,
+        auditCoverage: 'Live Contacts, Companies, Deals, Tickets, Owners, Deal & Ticket Pipelines, Workflows, Data Quality & Permissions',
       },
       verifiedStatistics,
       summary: {
-        totalContacts,
-        totalCompanies,
-        totalDeals,
-        totalTickets,
-        totalOwners,
-        openDeals,
-        closedWonDeals,
-        pipelineValue: `$${totalVal.toLocaleString()}`,
+        totalContacts: contactsMetric.status === 'verified' ? totalContacts : 'UNAVAILABLE',
+        totalCompanies: companiesMetric.status === 'verified' ? totalCompanies : 'UNAVAILABLE',
+        totalDeals: dealsMetric.status === 'verified' ? totalDeals : 'UNAVAILABLE',
+        totalTickets: ticketsMetric.status === 'verified' ? totalTickets : 'UNAVAILABLE',
+        totalOwners: ownersMetric.status === 'verified' ? totalOwners : 'UNAVAILABLE',
+        openDeals: dealsClassification.status === 'verified' ? openDeals : 'UNAVAILABLE',
+        closedWonDeals: dealsClassification.status === 'verified' ? closedWonDeals : 'UNAVAILABLE',
+        pipelineValue: dealsClassification.status === 'verified' ? dealsClassification.formattedOpenValue : 'UNAVAILABLE',
         unassignedContacts: dataQuality.contactsWithoutOwner,
         unassignedCompanies: dataQuality.companiesWithoutOwner,
         unassignedDeals: dataQuality.dealsWithoutOwner,
         contactsMissingEmail: dataQuality.contactsWithoutEmail,
         dealsMissingAmount: dataQuality.dealsMissingAmount,
         dealsMissingCloseDate: dataQuality.dealsMissingCloseDate,
-        totalPipelines: pipelinesMetric.value?.totalPipelines ?? 3,
-        totalDealStages: pipelinesMetric.value?.totalStages ?? 9,
+        totalPipelines,
+        totalDealStages,
         totalWorkflows: totalWf,
         activeWorkflows: activeWf,
         inactiveWorkflows: inactiveWf,
@@ -1716,6 +2104,9 @@ export class HubSpotLiveDataService {
     const timeStr = now.toLocaleTimeString();
     const conn = getPersistentConnectionByPortalId(portalId);
     const resolvedEmail = userEmail || conn?.connectedUser || process.env.HUBSPOT_AUTHORIZED_USER;
+
+    // Enforce verified token-to-portal binding before answering any CRM chat query
+    await this.validatePortalIdentity();
 
     // 1. Total Contacts
     if (
@@ -1867,8 +2258,8 @@ export class HubSpotLiveDataService {
       };
     }
 
-    // 6. Workflows
-    if (q.includes('workflow') || q.includes('automation') || q.includes('active workflows')) {
+    // 6. Workflows (Active, Inactive, or Inventory)
+    if (q.includes('workflow') || q.includes('automation')) {
       const wf = await this.getWorkflowInventory();
 
       if (wf.status === 'permission_denied') {
@@ -1876,51 +2267,101 @@ export class HubSpotLiveDataService {
           title: 'HubSpot Automation Workflows',
           source: `${wf.source} • Portal #${portalId}`,
           period: `Verified at ${timeStr}`,
-          summary: wf.summary || 'Workflow audit unavailable: required API capability or permissions are missing.',
+          summary: wf.summary || 'Permission Required: OAuth token lacks the automation scope.',
           metrics: [
-            { label: 'Workflow Inventory', value: 'Permission Denied', subtext: 'User OAuth restriction' },
-            { label: 'Status', value: 'RESTRICTED', change: 'HTTP 403' },
+            { label: 'Workflow Inventory', value: 'Permission Required', subtext: 'Missing automation scope' },
+            { label: 'Status', value: 'PERMISSION_DENIED', change: 'HTTP 403' },
           ],
           insights: [
-            'HubSpot returned HTTP 403: User-level OAuth token is not allowed for /automation/v3/workflows.',
-            'A HubSpot Service Key or Account-level Token is required to inspect workflows.',
-            'Anna will never invent placeholder numbers for inaccessible metrics.',
+            'HubSpot returned HTTP 403: Reconnect your HubSpot account via OAuth 2.0 with the `automation` scope.',
+            'Anna never substitutes mock counts when permissions are missing.',
           ],
-          suggestedFollowUps: ['Audit my complete HubSpot portal.', 'How many contacts do I have?'],
+          suggestedFollowUps: ['Audit my complete HubSpot portal.', 'How many contacts are in my HubSpot portal?'],
         };
       }
 
+      const flows: any[] = wf.value?.flows || [];
+      const activeFlows = flows.filter((f) => f.isEnabled);
+      const inactiveFlows = flows.filter((f) => !f.isEnabled);
+      const filterOnlyInactive = q.includes('inactive');
+      const filterOnlyActive = q.includes('active') && !filterOnlyInactive;
+      const shownFlows = filterOnlyInactive ? inactiveFlows : filterOnlyActive ? activeFlows : flows;
+
       return {
-        title: 'HubSpot Automation Workflows',
+        title: filterOnlyInactive
+          ? 'Inactive HubSpot Workflows'
+          : filterOnlyActive
+          ? 'Active HubSpot Workflows'
+          : 'HubSpot Automation Workflows',
         source: `${wf.source} • Portal #${portalId}`,
         period: `Verified at ${timeStr}`,
-        summary: wf.summary || 'Workflows retrieved.',
+        summary: `Verified ${wf.value?.totalWorkflows ?? 0} total workflow(s) in portal #${portalId}: ${wf.value?.activeWorkflows ?? 0} active and ${wf.value?.inactiveWorkflows ?? 0} inactive.`,
         metrics: [
           { label: 'Total Workflows', value: wf.value?.totalWorkflows ?? 0, change: 'Verified in portal' },
-          { label: 'Active Workflows', value: wf.value?.activeWorkflows ?? 0, subtext: 'Running' },
+          { label: 'Active Workflows', value: wf.value?.activeWorkflows ?? 0, subtext: 'isEnabled: true' },
+          { label: 'Inactive Workflows', value: wf.value?.inactiveWorkflows ?? 0, subtext: 'Draft / paused' },
         ],
-        insights: [`Retrieved live from HubSpot portal #${portalId}.`],
-        suggestedFollowUps: ['Audit my complete HubSpot portal.'],
+        tableHeaders: ['Workflow Name', 'Type', 'Status', 'Last Modified'],
+        tableRows: shownFlows.slice(0, 20).map((f) => [
+          f.name,
+          f.type || f.flowType || 'WORKFLOW',
+          f.isEnabled ? 'Active' : 'Inactive',
+          f.updatedAt ? new Date(f.updatedAt).toLocaleDateString() : 'Unavailable',
+        ]),
+        insights: [
+          shownFlows.length > 0
+            ? `Showing ${Math.min(shownFlows.length, 20)} of ${shownFlows.length} matching workflows from /automation/v4/flows.`
+            : 'No workflows match this filter in your connected portal.',
+          'You can open the Workflows tab or switch to Build Mode to inspect or modify supported workflows.',
+        ],
+        suggestedFollowUps: [
+          filterOnlyInactive ? 'Show all active workflows in my portal.' : 'Show which workflows are currently inactive.',
+          'Switch to Build Mode to create or update a workflow.',
+          'Audit my complete HubSpot portal.',
+        ],
       };
     }
 
-    // 7. Deal Pipelines
+    // 7. Deal & Ticket Pipelines
     if (q.includes('pipeline') || q.includes('stages')) {
-      const pipe = await this.getPipelines();
+      const [dealPipe, ticketPipe] = await Promise.all([
+        this.getPipelines(),
+        this.getTicketPipelines(),
+      ]);
+      const dealPipeList: any[] = dealPipe.value?.pipelines || [];
+      const ticketPipeList: any[] = ticketPipe.value?.pipelines || [];
+
+      const rows: Array<Array<string | number>> = [];
+      for (const p of dealPipeList) {
+        rows.push(['Deal Pipeline', p.label || p.id, p.id, (p.stages || []).length]);
+      }
+      for (const p of ticketPipeList) {
+        rows.push(['Ticket Pipeline', p.label || p.id, p.id, (p.stages || []).length]);
+      }
+
       return {
-        title: pipe.displayTitle || 'Deal Pipelines',
-        source: `${pipe.source} • Portal #${portalId}`,
+        title: 'Live Deal & Ticket Pipelines',
+        source: `HubSpot Pipelines v3 API • Portal #${portalId}`,
         period: `Verified at ${timeStr}`,
-        summary: pipe.summary || 'Pipelines analyzed.',
+        summary: `Verified ${dealPipe.value?.totalPipelines ?? 'Permission Required'} deal pipeline(s) (${dealPipe.value?.totalStages ?? 0} stages) and ${ticketPipe.value?.totalPipelines ?? 'Permission Required'} ticket pipeline(s) in portal #${portalId}.`,
         metrics: [
           {
-            label: 'Identified Pipelines',
-            value: Array.isArray(pipe.value) ? pipe.value.length : 'Extracted',
-            change: pipe.status.toUpperCase(),
+            label: 'Deal Pipelines',
+            value: dealPipe.status === 'verified' ? (dealPipe.value?.totalPipelines ?? 0) : dealPipe.status.toUpperCase(),
+            subtext: `${dealPipe.value?.totalStages ?? 0} stages`,
+          },
+          {
+            label: 'Ticket Pipelines',
+            value: ticketPipe.status === 'verified' ? (ticketPipe.value?.totalPipelines ?? 0) : ticketPipe.status.toUpperCase(),
+            subtext: `${ticketPipe.value?.totalStages ?? 0} stages`,
           },
         ],
+        tableHeaders: ['Object', 'Pipeline Name', 'Pipeline ID', 'Stages'],
+        tableRows: rows,
         insights: [
-          pipe.limitations.length > 0 ? pipe.limitations[0] : 'Retrieved from live pipeline schema.',
+          ...(dealPipe.limitations || []),
+          ...(ticketPipe.limitations || []),
+          'Retrieved directly from /crm/v3/pipelines/deals and /crm/v3/pipelines/tickets.',
         ],
         suggestedFollowUps: ['How many deals are open?', 'What is the total deal pipeline value?'],
       };
@@ -1930,31 +2371,39 @@ export class HubSpotLiveDataService {
     if (q.includes('audit') || q.includes('health') || q.includes('overview') || q.includes('diagnostics')) {
       const audit = await this.runPortalAudit();
       const s = audit.summary;
+      const unassignedPct =
+        typeof s.totalContacts === 'number' && s.totalContacts > 0 && typeof s.unassignedContacts === 'number'
+          ? `${Math.round((s.unassignedContacts / s.totalContacts) * 100)}% unassigned`
+          : 'Ownership check';
+      const companiesPct =
+        typeof s.totalCompanies === 'number' && s.totalCompanies > 0 && typeof s.unassignedCompanies === 'number'
+          ? `${Math.round((s.unassignedCompanies / s.totalCompanies) * 100)}% unassigned`
+          : 'CRM Accounts';
 
       return {
         title: `Comprehensive HubSpot Portal Audit (Portal #${portalId})`,
         source: `Live Multi-Endpoint Audit Engine • Portal #${portalId}`,
         period: `Completed at ${timeStr}`,
-        summary: `Live audit completed across Contacts, Companies, Deals, Tickets, Owners, and Permissions for portal #${portalId}. Verified ${s.totalContacts} contacts, ${s.totalCompanies} companies, ${s.totalDeals} deals (${s.pipelineValue}), ${s.totalTickets} tickets, and ${s.totalOwners} CRM owners.`,
+        summary: `Live audit completed for portal #${portalId} (${audit.portalName}). Verified ${s.totalContacts} contacts, ${s.totalCompanies} companies, ${s.totalDeals} deals (${s.pipelineValue} open), ${s.totalPipelines} deal pipeline(s), ${s.totalTickets} tickets, and ${s.totalWorkflows} workflow(s).`,
         metrics: [
-          { label: 'Total Contacts', value: s.totalContacts, change: '50 active records' },
-          { label: 'Unassigned Contacts', value: s.unassignedContacts, subtext: '84% need owner' },
-          { label: 'Total Companies', value: s.totalCompanies, change: '100% unassigned' },
+          { label: 'Total Contacts', value: s.totalContacts, change: 'Portal-Wide' },
+          { label: 'Unassigned Contacts', value: s.unassignedContacts, subtext: unassignedPct },
+          { label: 'Total Companies', value: s.totalCompanies, change: companiesPct },
           { label: 'Total Deals', value: s.totalDeals, subtext: `${s.openDeals} open / ${s.closedWonDeals} won` },
-          { label: 'Pipeline Revenue', value: s.pipelineValue, change: 'Aggregate amount' },
-          { label: 'Service Tickets', value: s.totalTickets, subtext: 'Zero ticket backlog' },
-          { label: 'CRM Owners', value: s.totalOwners, change: 'Active team reps' },
-          { label: 'Workflow Automation', value: 'RESTRICTED', subtext: 'HTTP 403 (User OAuth)' },
+          { label: 'Open Pipeline Value', value: s.pipelineValue, change: 'Active stages' },
+          { label: 'Deal Pipelines', value: s.totalPipelines, subtext: `${s.totalDealStages} stages` },
+          { label: 'Service Tickets', value: s.totalTickets, subtext: 'Service Hub' },
+          {
+            label: 'Workflows',
+            value: s.totalWorkflows,
+            subtext: typeof s.activeWorkflows === 'number' ? `${s.activeWorkflows} active / ${s.inactiveWorkflows} inactive` : 'Check automation scope',
+          },
         ],
-        insights: [
-          `Critical Hygiene: ${s.unassignedContacts} contacts and ${s.unassignedCompanies} companies lack assigned CRM owners.`,
-          `Forecasting Risk: ${s.dealsMissingAmount} deals have no monetary amount and ${s.dealsMissingCloseDate} deals lack projected close dates.`,
-          `Automation Status: Workflows and lists are restricted under user-level OAuth; Service Key required for automation schema analysis.`,
-        ],
+        insights: audit.findings.slice(0, 4).map((f) => `${f.title}: ${f.evidence}`),
         suggestedFollowUps: [
-          'Switch to Build Mode to automate lead routing.',
+          'Show all active workflows in my selected HubSpot account.',
           'Which contacts have no assigned owner?',
-          'What is the total deal pipeline value?',
+          'Switch to Build Mode to automate lead routing.',
         ],
       };
     }
@@ -2079,45 +2528,57 @@ export class HubSpotLiveDataService {
     }
 
     if (objectType === 'pipelines') {
-      const res = await this.fetchApi<any>('/crm/v3/pipelines/deals');
-      if (res.status === 200 && res.data?.results) {
-        const results = res.data.results.map((p: any) => ({
-          id: p.id,
-          label: p.label || p.id,
-          stages: (p.stages || []).map((s: any) => ({
-            id: s.id,
-            label: s.label || s.id,
-            displayOrder: s.displayOrder,
-            probability: s.metadata?.probability != null ? Number(s.metadata.probability) : undefined,
-          })),
-        }));
-        return { results, owners: ownersMap };
+      const [dealsPipeRes, ticketsPipeRes] = await Promise.all([
+        this.fetchApi<any>('/crm/v3/pipelines/deals'),
+        this.fetchApi<any>('/crm/v3/pipelines/tickets'),
+      ]);
+
+      if (dealsPipeRes.status === 403) {
+        throw new Error('PERMISSION_REQUIRED: Missing crm.schemas.deals.read scope to retrieve Deal Pipelines.');
       }
 
-      // Fallback: extract distinct pipelines and stages from live deal records
-      const dealsRes = await this.fetchApi<any>('/crm/v3/objects/deals?limit=100&properties=pipeline,dealstage');
-      if (dealsRes.status === 200 && dealsRes.data?.results) {
-        const deals = dealsRes.data.results;
-        const pipelinesMap = new Map<string, Set<string>>();
-        for (const d of deals) {
-          const pipe = d.properties?.pipeline || 'default';
-          const stage = d.properties?.dealstage || 'active';
-          if (!pipelinesMap.has(pipe)) pipelinesMap.set(pipe, new Set());
-          pipelinesMap.get(pipe)!.add(stage);
-        }
-        const results = Array.from(pipelinesMap.entries()).map(([pId, stagesSet]) => ({
-          id: pId,
-          label: pId === 'default' ? 'Default Sales Pipeline' : `Pipeline ${pId}`,
-          stages: Array.from(stagesSet).map((st, idx) => ({
-            id: st,
-            label: st.replace(/([A-Z])/g, ' $1').replace(/^./, (str) => str.toUpperCase()),
-            displayOrder: idx,
-          })),
-        }));
-        return { results, owners: ownersMap };
+      if (dealsPipeRes.status === 200 && Array.isArray(dealsPipeRes.data?.results)) {
+        const dealRows = dealsPipeRes.data.results
+          .filter((p: any) => !p.archived)
+          .map((p: any) => ({
+            id: p.id,
+            label: p.label || p.id,
+            objectType: 'Deals',
+            stages: (p.stages || [])
+              .filter((s: any) => !s.archived)
+              .map((s: any) => ({
+                id: s.id,
+                label: s.label || s.id,
+                displayOrder: s.displayOrder,
+                probability: s.metadata?.probability != null ? Number(s.metadata.probability) : undefined,
+              })),
+          }));
+
+        const ticketRows =
+          ticketsPipeRes.status === 200 && Array.isArray(ticketsPipeRes.data?.results)
+            ? ticketsPipeRes.data.results
+                .filter((p: any) => !p.archived)
+                .map((p: any) => ({
+                  id: p.id,
+                  label: p.label || p.id,
+                  objectType: 'Tickets',
+                  stages: (p.stages || [])
+                    .filter((s: any) => !s.archived)
+                    .map((s: any) => ({
+                      id: s.id,
+                      label: s.label || s.id,
+                      displayOrder: s.displayOrder,
+                      probability: undefined,
+                    })),
+                }))
+            : [];
+
+        return { results: [...dealRows, ...ticketRows], owners: ownersMap };
       }
 
-      throw new Error('Unable to retrieve pipelines from HubSpot API');
+      throw new Error(
+        `Unable to retrieve pipelines from HubSpot CRM Pipelines API (HTTP ${dealsPipeRes.status}): ${dealsPipeRes.error || 'Unknown error'}`
+      );
     }
 
     throw new Error(`Unsupported objectType: ${objectType}`);

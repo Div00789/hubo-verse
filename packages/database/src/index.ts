@@ -12,6 +12,7 @@ import type {
   PortalSchemaRegistry,
   WorkflowBlueprint,
   WorkflowDeploymentRecord,
+  WorkflowChangeAuditEntry,
 } from '@huboverse/types';
 
 export function createSupabaseServerClient(supabaseUrl: string, serviceRoleKey: string) {
@@ -553,6 +554,7 @@ export interface PersistentConnectionRecord extends HubSpotPortalConnection {
 interface StoreData {
   activePortalId: string | null;
   connections: Record<string, PersistentConnectionRecord>;
+  workflowAuditLogs?: WorkflowChangeAuditEntry[];
 }
 
 function getFs(): any {
@@ -573,6 +575,58 @@ function getPath(): any {
   }
 }
 
+function getNodeCrypto(): any {
+  if (typeof window !== 'undefined') return null;
+  try {
+    return eval('require')('crypto');
+  } catch {
+    return null;
+  }
+}
+
+function getEncryptionKeyHex(): string | null {
+  if (typeof process === 'undefined' || !process.env) return null;
+  const key = process.env.HUBSPOT_TOKEN_ENCRYPTION_KEY;
+  if (key && /^[0-9a-fA-F]{64}$/.test(key.trim())) {
+    return key.trim();
+  }
+  return null;
+}
+
+function encryptField(plainText: string | undefined | null): string | undefined {
+  if (!plainText) return undefined;
+  const nodeCrypto = getNodeCrypto();
+  const keyHex = getEncryptionKeyHex();
+  if (!nodeCrypto || !keyHex) return plainText;
+  const key = Buffer.from(keyHex, 'hex');
+  const iv = nodeCrypto.randomBytes(12);
+  const cipher = nodeCrypto.createCipheriv('aes-256-gcm', key, iv);
+  let encrypted = cipher.update(plainText, 'utf8', 'hex');
+  encrypted += cipher.final('hex');
+  const authTag = cipher.getAuthTag().toString('hex');
+  return JSON.stringify({ iv: iv.toString('hex'), authTag, encryptedData: encrypted });
+}
+
+function decryptField(payloadStr: string | undefined | null): string | undefined {
+  if (!payloadStr) return undefined;
+  if (!payloadStr.startsWith('{')) return payloadStr;
+  const nodeCrypto = getNodeCrypto();
+  const keyHex = getEncryptionKeyHex();
+  if (!nodeCrypto || !keyHex) return undefined;
+  try {
+    const payload = JSON.parse(payloadStr);
+    if (!payload.iv || !payload.authTag || !payload.encryptedData) return undefined;
+    const key = Buffer.from(keyHex, 'hex');
+    const decipher = nodeCrypto.createDecipheriv('aes-256-gcm', key, Buffer.from(payload.iv, 'hex'));
+    decipher.setAuthTag(Buffer.from(payload.authTag, 'hex'));
+    let decrypted = decipher.update(payload.encryptedData, 'hex', 'utf8');
+    decrypted += decipher.final('utf8');
+    return decrypted;
+  } catch {
+    return undefined;
+  }
+}
+
 function getStorageFilePath(): string {
   const nodePath = getPath();
   const rootPath = typeof process !== 'undefined' && process.cwd ? process.cwd() : '.';
@@ -580,81 +634,54 @@ function getStorageFilePath(): string {
 }
 
 let memoryStore: StoreData | null = null;
+let lastLoadedMtimeMs = -1;
+
+function hydrateDecryptedConnection(conn: PersistentConnectionRecord): PersistentConnectionRecord {
+  const decryptedAccess = conn.accessToken || decryptField(conn.encryptedAccessToken);
+  const decryptedRefresh = conn.refreshToken || decryptField(conn.encryptedRefreshToken);
+  return {
+    ...conn,
+    accessToken: decryptedAccess,
+    refreshToken: decryptedRefresh,
+  };
+}
 
 function loadStoreFromDisk(): StoreData {
   const nodeFs = getFs();
   const filePath = getStorageFilePath();
   try {
     if (nodeFs && nodeFs.existsSync(filePath)) {
+      const stat = nodeFs.statSync(filePath);
+      if (memoryStore && stat.mtimeMs === lastLoadedMtimeMs) {
+        return memoryStore;
+      }
       const content = nodeFs.readFileSync(filePath, 'utf8');
       const parsed = JSON.parse(content);
       if (parsed && typeof parsed.connections === 'object') {
-        memoryStore = parsed;
-        return parsed;
+        const hydratedConnections: Record<string, PersistentConnectionRecord> = {};
+        for (const [pid, rec] of Object.entries(parsed.connections as Record<string, PersistentConnectionRecord>)) {
+          hydratedConnections[pid] = hydrateDecryptedConnection(rec);
+        }
+        memoryStore = {
+          activePortalId: parsed.activePortalId || null,
+          connections: hydratedConnections,
+          workflowAuditLogs: Array.isArray(parsed.workflowAuditLogs) ? parsed.workflowAuditLogs : [],
+        };
+        lastLoadedMtimeMs = stat.mtimeMs;
+        return memoryStore;
       }
     }
   } catch {
     // Fallback if read fails
   }
 
-  const defaultPortalId = process.env.HUBSPOT_PORTAL_ID || process.env.HUBSPOT_DEFAULT_PORTAL_ID || '39611297';
-  const defaultPortalName = process.env.HUBSPOT_PORTAL_NAME || 'HuboExperts';
-  const hasRefreshToken = Boolean(process.env.HUBSPOT_REFRESH_TOKEN);
-
-  const initialConnections: Record<string, PersistentConnectionRecord> = {};
-
-  if (hasRefreshToken || process.env.HUBSPOT_ACCESS_TOKEN) {
-    initialConnections[defaultPortalId] = {
-      id: `conn_hs_${defaultPortalId}`,
-      organizationId: 'org_enterprise_01',
-      workspaceId: 'org_enterprise_01',
-      portalId: defaultPortalId,
-      portalName: defaultPortalName,
-      accountName: defaultPortalName,
-      hubspotDomain: `app.hubspot.com/reports-dashboard/${defaultPortalId}`,
-      installedScopes: [
-        'crm.objects.contacts.read',
-        'crm.objects.contacts.write',
-        'crm.schemas.contacts.read',
-        'crm.schemas.contacts.write',
-        'crm.objects.deals.read',
-        'crm.objects.deals.write',
-        'crm.schemas.deals.read',
-        'crm.objects.companies.read',
-        'crm.objects.owners.read',
-        'automation',
-        'crm.lists.read',
-        'crm.lists.write',
-      ],
-      hubs: {
-        Marketing: 'Professional',
-        Sales: 'Enterprise',
-        Service: 'Professional',
-        Operations: 'Starter',
-        CMS: 'Starter',
-      },
-      status: 'CONNECTED',
-      connectionStatus: 'CONNECTED',
-      connectedByUserId: process.env.HUBSPOT_AUTHORIZED_USER || 'div@huboexperts.com',
-      connectedUser: process.env.HUBSPOT_AUTHORIZED_USER || 'div@huboexperts.com',
-      connectedAt: '2026-02-01T12:00:00Z',
-      lastSyncedAt: new Date().toISOString(),
-      lastSuccessfulCheck: new Date().toLocaleTimeString(),
-      lastVerifiedAt: new Date().toISOString(),
-      authMethod: 'OAUTH',
-      isLiveConnected: true,
-      refreshToken: process.env.HUBSPOT_REFRESH_TOKEN,
-      accessToken: process.env.HUBSPOT_ACCESS_TOKEN,
-    };
-  }
-
   const initialData: StoreData = {
-    activePortalId: Object.keys(initialConnections)[0] || null,
-    connections: initialConnections,
+    activePortalId: null,
+    connections: {},
+    workflowAuditLogs: [],
   };
 
   memoryStore = initialData;
-  saveStoreToDisk(initialData);
   return initialData;
 }
 
@@ -663,17 +690,41 @@ function saveStoreToDisk(data: StoreData): void {
   if (!nodeFs) return;
   const filePath = getStorageFilePath();
   try {
-    nodeFs.writeFileSync(filePath, JSON.stringify(data, null, 2), 'utf8');
+    // Strip plaintext tokens before writing to disk; store AES-256-GCM ciphertexts only
+    const sanitizedConnections: Record<string, PersistentConnectionRecord> = {};
+    for (const [pid, conn] of Object.entries(data.connections)) {
+      const encryptedAccess = conn.accessToken
+        ? encryptField(conn.accessToken)
+        : conn.encryptedAccessToken;
+      const encryptedRefresh = conn.refreshToken
+        ? encryptField(conn.refreshToken)
+        : conn.encryptedRefreshToken;
+
+      const copy: PersistentConnectionRecord = {
+        ...conn,
+        encryptedAccessToken: encryptedAccess,
+        encryptedRefreshToken: encryptedRefresh,
+      };
+      delete copy.accessToken;
+      delete copy.refreshToken;
+      sanitizedConnections[pid] = copy;
+    }
+
+    const serialized: StoreData = {
+      activePortalId: data.activePortalId,
+      connections: sanitizedConnections,
+      workflowAuditLogs: (data.workflowAuditLogs || []).slice(0, 200),
+    };
+    nodeFs.writeFileSync(filePath, JSON.stringify(serialized, null, 2), 'utf8');
+    const stat = nodeFs.statSync(filePath);
+    lastLoadedMtimeMs = stat.mtimeMs;
   } catch {
-    // If write fails, memoryStore remains active
+    // If write fails (e.g. read-only FS), memoryStore remains active
   }
 }
 
 function getStore(): StoreData {
-  if (!memoryStore) {
-    return loadStoreFromDisk();
-  }
-  return memoryStore;
+  return loadStoreFromDisk();
 }
 
 function normalizeConnectionStatus(conn: PersistentConnectionRecord): 'CONNECTED' | 'NEEDS_REAUTH' | 'DISCONNECTED' {
@@ -817,15 +868,37 @@ export function getHubSpotConnectionByPortalId(portalId: string): StoredHubSpotC
 
 export function saveHubSpotConnection(conn: StoredHubSpotConnection): void {
   savePersistentConnection(conn);
+}
 
-  if (!runtimeSchemaRegistry[conn.portalId]) {
-    runtimeSchemaRegistry[conn.portalId] = {
-      ...DEMO_PORTAL_SCHEMA_REGISTRY,
-      portalId: conn.portalId,
-      portalName: conn.portalName,
-      refreshedAt: new Date().toISOString(),
-    };
+export function sanitizeConnectionForClient(conn: PersistentConnectionRecord): Omit<
+  PersistentConnectionRecord,
+  'accessToken' | 'refreshToken' | 'encryptedAccessToken' | 'encryptedRefreshToken'
+> {
+  const {
+    accessToken: _at,
+    refreshToken: _rt,
+    encryptedAccessToken: _eat,
+    encryptedRefreshToken: _ert,
+    ...safe
+  } = conn;
+  return safe;
+}
+
+export function recordWorkflowChangeAudit(entry: WorkflowChangeAuditEntry): void {
+  const store = getStore();
+  if (!store.workflowAuditLogs) {
+    store.workflowAuditLogs = [];
   }
+  store.workflowAuditLogs.unshift(entry);
+  store.workflowAuditLogs = store.workflowAuditLogs.slice(0, 200);
+  saveStoreToDisk(store);
+}
+
+export function getWorkflowChangeAudits(portalId?: string): WorkflowChangeAuditEntry[] {
+  const store = getStore();
+  const logs = store.workflowAuditLogs || [];
+  if (!portalId) return logs;
+  return logs.filter((l) => l.portalId === String(portalId).trim());
 }
 
 export function deleteHubSpotConnection(portalId: string): boolean {

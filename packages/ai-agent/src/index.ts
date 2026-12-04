@@ -16,6 +16,7 @@ import {
   HubSpotCrmQueryService,
   HubSpotLiveDataService,
   HubSpotWorkflowAdapter,
+  HubSpotWorkflowsV4Service,
 } from '@huboverse/hubspot-sdk';
 import {
   DEMO_PORTAL_SCHEMA_REGISTRY,
@@ -46,11 +47,13 @@ export const WorkflowStepSchema = z.object({
     'DELAY',
     'SET_PROPERTY',
     'CREATE_TASK',
+    'ASSIGN_OWNER',
     'SEND_INTERNAL_NOTIFICATION',
     'SEND_MARKETING_EMAIL',
     'ADD_TO_LIST',
     'REMOVE_FROM_LIST',
     'IF_THEN_BRANCH',
+    'PRESERVED_RAW',
   ]),
   description: z.string().min(3),
   fields: z.record(z.any()),
@@ -61,7 +64,7 @@ export const WorkflowDefinitionSchema = z.object({
   name: z.string().min(3, 'Workflow name must be descriptive'),
   type: z.enum(['CONTACT_FLOW', 'PLATFORM_FLOW']),
   objectType: z.enum(['CONTACT', 'DEAL', 'COMPANY', 'TICKET']),
-  isEnabled: z.literal(false).describe('Workflows must ALWAYS be created in an inactive draft state!'),
+  isEnabled: z.boolean().default(false).describe('Workflows are always created in an inactive draft state initially!'),
   reEnrollment: z.boolean().default(false),
   enrollmentTrigger: EnrollmentTriggerSchema,
   startStepId: z.string().min(1),
@@ -96,6 +99,166 @@ export class HuboVerseBuildModeArchitect {
     const promptLower = userPrompt.toLowerCase();
     const historyText = conversationHistory ? conversationHistory.map((h) => h.content.toLowerCase()).join(' ') : '';
     const combinedContext = `${promptLower} ${historyText}`;
+
+    // --------------------------------------------------------------------------
+    // CASE 0: Deal Stage Task Automation (e.g. Proposal stage -> Create task)
+    // --------------------------------------------------------------------------
+    if (
+      combinedContext.includes('deal') &&
+      (combinedContext.includes('stage') || combinedContext.includes('proposal') || combinedContext.includes('task'))
+    ) {
+      const dealPipelines = schema.pipelines?.deals || [];
+      let matchedStage: { id: string; label: string; pipelineId: string } | null = null;
+      for (const pipe of dealPipelines) {
+        for (const stg of pipe.stages || []) {
+          if (
+            combinedContext.includes(stg.label.toLowerCase()) ||
+            combinedContext.includes(stg.id.toLowerCase())
+          ) {
+            matchedStage = { id: stg.id, label: stg.label, pipelineId: pipe.id };
+            break;
+          }
+        }
+        if (matchedStage) break;
+      }
+
+      const defaultStage = matchedStage || (dealPipelines[0]?.stages?.[0]
+        ? { id: dealPipelines[0].stages[0].id, label: dealPipelines[0].stages[0].label, pipelineId: dealPipelines[0].id }
+        : null);
+
+      if (!defaultStage) {
+        return {
+          status: 'NEEDS_CLARIFICATION',
+          clarification_question:
+            'No deal stages were retrieved for this portal yet. Please verify crm.schemas.deals.read permission and refresh portal metadata.',
+          missing_dependencies: ['Verified HubSpot deal pipeline stage ID'],
+          summary: 'Deal stage task automation waiting for live portal pipeline stages.',
+          workflow: null,
+        };
+      }
+
+      const matchedOwner = schema.owners?.find(
+        (o) =>
+          (o.firstName && combinedContext.includes(o.firstName.toLowerCase())) ||
+          (o.email && combinedContext.includes(o.email.toLowerCase()))
+      );
+
+      const blueprint: WorkflowBlueprint = {
+        status: 'READY',
+        clarification_question: null,
+        missing_dependencies: [],
+        summary: `Creates a follow-up task when a deal enters stage "${defaultStage.label}" (ID: ${defaultStage.id}).`,
+        workflow: {
+          name: `Deal Stage Task: ${defaultStage.label}`,
+          type: 'PLATFORM_FLOW',
+          objectType: 'DEAL',
+          isEnabled: false,
+          reEnrollment: false,
+          enrollmentTrigger: {
+            logic: 'AND',
+            filters: [
+              {
+                property: 'dealstage',
+                operator: 'EQ',
+                value: defaultStage.id,
+              },
+            ],
+          },
+          startStepId: 'step_1',
+          steps: [
+            {
+              stepId: 'step_1',
+              actionType: 'CREATE_TASK',
+              description: `Create task when deal reaches ${defaultStage.label}`,
+              fields: {
+                subject: `Review deal in ${defaultStage.label}`,
+                body: `Deal entered ${defaultStage.label} stage. Confirm next steps, decision criteria, and close date.`,
+                task_type: 'TODO',
+                owner_id: matchedOwner?.id || schema.owners?.[0]?.id || null,
+                due_in_days: 1,
+              },
+              nextStepId: null,
+            },
+          ],
+        },
+      };
+
+      return WorkflowBlueprintSchema.parse(blueprint) as WorkflowBlueprint;
+    }
+
+    // --------------------------------------------------------------------------
+    // CASE 0B: Contact Form Submission / Inbound Trigger Workflow
+    // --------------------------------------------------------------------------
+    if (combinedContext.includes('form') || combinedContext.includes('submits')) {
+      const matchedOwner = schema.owners?.find(
+        (o) =>
+          (o.firstName && combinedContext.includes(o.firstName.toLowerCase())) ||
+          (o.email && combinedContext.includes(o.email.toLowerCase()))
+      );
+      const ownerId = matchedOwner?.id || schema.owners?.[0]?.id || null;
+      const ownerLabel = matchedOwner
+        ? `${matchedOwner.firstName} ${matchedOwner.lastName}`.trim()
+        : schema.owners?.[0]
+        ? `${schema.owners[0].firstName} ${schema.owners[0].lastName}`.trim()
+        : 'Sales Rep';
+
+      const blueprint: WorkflowBlueprint = {
+        status: 'READY',
+        clarification_question: null,
+        missing_dependencies: [],
+        summary: `Enrolls new form-submitted contacts (recent conversion present), updates Lead Status, and creates an outreach task${ownerId ? ` for ${ownerLabel}` : ''}.`,
+        workflow: {
+          name: 'New Form Submission Lead Follow-Up',
+          type: 'CONTACT_FLOW',
+          objectType: 'CONTACT',
+          isEnabled: false,
+          reEnrollment: false,
+          enrollmentTrigger: {
+            logic: 'AND',
+            filters: [
+              {
+                property: 'recent_conversion_event_name',
+                operator: 'IS_KNOWN',
+                value: '',
+              },
+            ],
+          },
+          startStepId: 'step_1',
+          steps: [
+            ...(ownerId
+              ? [
+                  {
+                    stepId: 'step_1',
+                    actionType: 'ASSIGN_OWNER' as const,
+                    description: `Assign contact owner to ${ownerLabel}`,
+                    fields: {
+                      property_name: 'hubspot_owner_id',
+                      owner_id: ownerId,
+                      value: ownerId,
+                    },
+                    nextStepId: 'step_2',
+                  },
+                ]
+              : []),
+            {
+              stepId: ownerId ? 'step_2' : 'step_1',
+              actionType: 'CREATE_TASK',
+              description: 'Create immediate form follow-up task',
+              fields: {
+                subject: 'Follow up with new form submission contact',
+                body: 'Reach out to contact who submitted an inbound HubSpot form.',
+                task_type: 'CALL',
+                owner_id: ownerId,
+                due_in_days: 1,
+              },
+              nextStepId: null,
+            },
+          ],
+        },
+      };
+
+      return WorkflowBlueprintSchema.parse(blueprint) as WorkflowBlueprint;
+    }
 
     // --------------------------------------------------------------------------
     // CASE 1: Lead Assignment & Follow-Up Task Automation
@@ -727,7 +890,7 @@ STRICT GROUNDING RULES:
 
 /**
  * ============================================================================
- * 4. WORKFLOW EXECUTION ENGINE (APPROVED BLUEPRINT -> HUBSPOT API)
+ * 4. WORKFLOW EXECUTION ENGINE (APPROVED BLUEPRINT -> HUBSPOT V4 API)
  * ============================================================================
  */
 export async function executeWorkflowDeploymentEngine(
@@ -743,42 +906,33 @@ export async function executeWorkflowDeploymentEngine(
     throw new Error('Cannot deploy a blueprint without a valid workflow definition.');
   }
 
-  // 1. Fetch connected portal schema registry
-  const schema = getPortalSchemaRegistry(hubspotConnection.portalId);
+  const wfService = new HubSpotWorkflowsV4Service(hubspotConnection.portalId);
+  const safeWorkflow: WorkflowDefinition = {
+    ...blueprint.workflow,
+    isEnabled: false, // Mandatory inactive draft on AI Build deployment
+  };
 
-  // 2. Translate blueprint into native HubSpot Workflows payload
-  const adapter = new HubSpotWorkflowAdapter();
-  const { hubspotPayload, unsupportedActions } = adapter.translateToNativeHubSpot(blueprint.workflow, schema);
-
-  if (unsupportedActions.length > 0) {
-    throw new Error(`Unsupported native actions detected: ${unsupportedActions.join(', ')}`);
+  const translated = wfService.translateDefinitionToV4Payload(safeWorkflow, { isUpdate: false });
+  if (translated.validationErrors.length > 0) {
+    throw new Error(`VALIDATION_FAILED: ${translated.validationErrors.join(' | ')}`);
   }
 
-  // 3. Deploy in INACTIVE state
-  const liveToken = (await new HubSpotLiveDataService(hubspotConnection.portalId).getValidAccessToken()) || 'mock_token';
-  const deployResult = await adapter.deployWorkflowDraft(
-    liveToken,
-    hubspotConnection.portalId,
-    hubspotPayload
-  );
+  const deployResult = await wfService.createWorkflow(safeWorkflow, userId);
 
-  // 4. Read-back verification
-  const verification = adapter.verifyDeployment(blueprint.workflow, deployResult.readBackData);
-
-  // 5. Persist deployment record
   const deploymentRecord: WorkflowDeploymentRecord = {
     id: `dep_${Date.now()}`,
     organizationId: hubspotConnection.organizationId,
     portalId: hubspotConnection.portalId,
+    approvedByUserId: userId,
     blueprintId: `bp_${Date.now()}`,
     blueprintVersion: 1,
     idempotencyKey,
     blueprintHash: `hash_${Date.now()}`,
-    hubspotWorkflowId: deployResult.hubspotWorkflowId,
-    status: verification.verified ? 'CREATED_INACTIVE' : 'VERIFICATION_FAILED',
+    hubspotWorkflowId: deployResult.workflowId,
+    status: deployResult.readBackVerified ? 'CREATED_INACTIVE' : 'VERIFICATION_FAILED',
     deepLink: deployResult.deepLink,
-    readbackVerified: verification.verified,
-    verificationNotes: verification.notes,
+    readbackVerified: deployResult.readBackVerified,
+    verificationNotes: deployResult.verificationNotes,
     deployedAt: new Date().toISOString(),
     verifiedAt: new Date().toISOString(),
   };
@@ -787,7 +941,7 @@ export async function executeWorkflowDeploymentEngine(
 
   return {
     deployment: deploymentRecord,
-    hubspotPayload,
+    hubspotPayload: translated.payload,
   };
 }
 

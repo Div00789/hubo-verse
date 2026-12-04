@@ -102,7 +102,7 @@ export async function GET(request: NextRequest) {
     const hubId = String(info.hub_id);
     const userEmail = info.user || 'Authorized User';
     const scopes: string[] = info.scopes || [];
-    let portalName = info.hub_name || `HubSpot Account #${hubId}`;
+    let portalName = info.hub_name || '';
 
     // Try retrieving official account name from account details
     try {
@@ -111,11 +111,13 @@ export async function GET(request: NextRequest) {
       });
       if (acctRes.ok) {
         const acct = await acctRes.json();
-        if (acct.uiDomain && !portalName) {
-          portalName = `HubSpot Portal #${hubId}`;
-        }
+        portalName = acct.portalName || acct.companyName || portalName;
       }
     } catch {}
+
+    if (!portalName) {
+      portalName = `HubSpot Portal #${hubId}`;
+    }
 
     // 5. Test Remote MCP Server Connection with the new Bearer Token
     const mcpClient = new HubSpotMcpClient(
@@ -124,14 +126,7 @@ export async function GET(request: NextRequest) {
     );
     await mcpClient.initialize().catch(() => {});
 
-    // 6. Encrypt Tokens with AES-256-GCM
-    const encryptionKey =
-      process.env.HUBSPOT_TOKEN_ENCRYPTION_KEY ||
-      '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
-
-    encryptToken(tokens.access_token, encryptionKey);
     if (tokens.refresh_token) {
-      encryptToken(tokens.refresh_token, encryptionKey);
       registerPortalRefreshToken(
         hubId,
         tokens.refresh_token,
@@ -140,15 +135,7 @@ export async function GET(request: NextRequest) {
       );
     }
 
-    // 7. Ground Portal Schema Registry
-    savePortalSchemaRegistry(hubId, {
-      ...DEMO_PORTAL_SCHEMA_REGISTRY,
-      portalId: hubId,
-      portalName,
-      refreshedAt: new Date().toISOString(),
-    });
-
-    // 8. Save Connected Account in Dynamic Store
+    // 6. Save Connected Account in Encrypted Store (tokens encrypted inside database module)
     saveHubSpotConnection({
       id: `conn_hs_${hubId}`,
       organizationId: 'org_enterprise_01',

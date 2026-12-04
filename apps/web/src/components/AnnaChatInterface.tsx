@@ -14,8 +14,7 @@ import {
   BarChart3,
 } from 'lucide-react';
 import { AnnaChatMessage } from '@huboverse/types';
-import { INITIAL_ANNA_MESSAGES, DEMO_HUBSPOT_CONNECTION } from '@huboverse/database';
-import { runAnnaChatStep } from '@huboverse/ai-agent';
+import { INITIAL_ANNA_MESSAGES } from '@huboverse/database';
 
 interface AnnaChatInterfaceProps {
   onSwitchToBuildMode: (suggestedPrompt?: string) => void;
@@ -186,14 +185,19 @@ export const AnnaChatInterface: React.FC<AnnaChatInterfaceProps> = ({
 
   const suggestedQuickQuestions = [
     'Audit my complete HubSpot portal.',
+    'Show all active workflows in my selected HubSpot account.',
+    'Show which workflows are currently inactive.',
     'How many contacts are in my HubSpot portal?',
-    'How many companies are there?',
     'How many deals are open?',
     'What is the total deal pipeline value?',
     'Which contacts have no assigned owner?',
     'Show my sales pipelines and deal stages.',
-    'What workflows are currently active?',
   ];
+
+  // Reset conversation context when active HubSpot portal switches
+  React.useEffect(() => {
+    setMessages(INITIAL_ANNA_MESSAGES);
+  }, [activePortalId]);
 
   const handleSend = async (textToSend?: string) => {
     const text = textToSend || inputValue;
@@ -201,7 +205,7 @@ export const AnnaChatInterface: React.FC<AnnaChatInterfaceProps> = ({
 
     const userMessage: AnnaChatMessage = {
       id: `usr_${Date.now()}`,
-      conversationId: 'conv_demo_01',
+      conversationId: 'conv_live',
       sender: 'USER',
       content: text,
       mode: 'CHAT',
@@ -213,42 +217,36 @@ export const AnnaChatInterface: React.FC<AnnaChatInterfaceProps> = ({
     setIsTyping(true);
 
     try {
-      // Execute read-only CRM query through server route handler
+      // Execute strictly through backend API route (no client-side demo fallback)
       const res = await fetch('/api/anna/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           query: text,
-          conversationId: 'conv_demo_01',
+          conversationId: 'conv_live',
           portalId: activePortalId,
         }),
       });
 
-      let result;
-      if (res.ok) {
-        result = await res.json();
-      } else {
-        // Fallback to client-side agent
-        result = await runAnnaChatStep({
-          conversationId: 'conv_demo_01',
-          userQuery: text,
-          organizationId: 'org_enterprise_01',
-          portalContext: {
-            portalId: activePortalId,
-            hubs: DEMO_HUBSPOT_CONNECTION.hubs,
-          },
-          retrievedCitations: [],
-          responseMarkdown: '',
-          suggestedPrompts: [],
-          tokensConsumed: 0,
-        });
-      }
-
+      const result = await res.json();
       setIsTyping(false);
+
+      if (!res.ok) {
+        const errReply: AnnaChatMessage = {
+          id: `err_${Date.now()}`,
+          conversationId: 'conv_live',
+          sender: 'ANNA',
+          content: `### ⚠️ Unable to Query HubSpot Portal\n\n${result.message || result.error || 'Authentication or API permission check failed.'}`,
+          mode: 'CHAT',
+          createdAt: new Date().toISOString(),
+        };
+        setMessages((prev) => [...prev, errReply]);
+        return;
+      }
 
       const botReply: AnnaChatMessage = {
         id: `anna_${Date.now()}`,
-        conversationId: 'conv_demo_01',
+        conversationId: 'conv_live',
         sender: 'ANNA',
         content: result.responseMarkdown,
         mode: 'CHAT',
@@ -256,9 +254,9 @@ export const AnnaChatInterface: React.FC<AnnaChatInterfaceProps> = ({
           {
             id: `cit_${Date.now()}`,
             sourceType: 'PORTAL_SCHEMA',
-            title: `Live CRM Data: Portal #${activePortalId}`,
-            snippet: result.dataResult?.summary || 'Authorised HubSpot CRM API response.',
-            url: `https://app.hubspot.com/contacts/${activePortalId}`,
+            title: activePortalId ? `Live CRM Data: Portal #${activePortalId}` : 'Anna Knowledge Base',
+            snippet: result.dataResult?.summary || 'Verified HubSpot API response.',
+            url: activePortalId ? `https://app.hubspot.com/contacts/${activePortalId}` : undefined,
           },
         ],
         suggestedPrompts: result.suggestedPrompts,

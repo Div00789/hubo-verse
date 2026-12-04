@@ -20,7 +20,7 @@ import {
   ArrowRight,
   TrendingUp,
 } from 'lucide-react';
-import type { UnifiedPortalMetrics } from '@huboverse/types';
+import type { UnifiedPortalMetrics, HubSpotDiagnosticsReport } from '@huboverse/types';
 
 export interface PortalConnectionItem {
   id: string;
@@ -45,7 +45,7 @@ interface PortalStatusCardProps {
   onActivePortalChange?: (portalId: string, portalName: string) => void;
 }
 
-type CrmTab = 'contacts' | 'companies' | 'deals' | 'pipelines';
+type CrmTab = 'contacts' | 'companies' | 'deals' | 'pipelines' | 'diagnostics';
 
 export const PortalStatusCard: React.FC<PortalStatusCardProps> = ({
   onSelectPortalForAnna,
@@ -60,10 +60,13 @@ export const PortalStatusCard: React.FC<PortalStatusCardProps> = ({
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
   const [isDropdownOpen, setIsDropdownOpen] = useState(false);
 
-  // Live Metrics
+  // Live Metrics & Diagnostics
   const [unifiedMetrics, setUnifiedMetrics] = useState<UnifiedPortalMetrics | null>(null);
   const [isLoadingMetrics, setIsLoadingMetrics] = useState(false);
   const [metricsError, setMetricsError] = useState<string | null>(null);
+  const [metricsErrorCode, setMetricsErrorCode] = useState<string | null>(null);
+  const [diagnostics, setDiagnostics] = useState<HubSpotDiagnosticsReport | null>(null);
+  const [isLoadingDiagnostics, setIsLoadingDiagnostics] = useState(false);
 
   // CRM Data Tabs
   const [activeTab, setActiveTab] = useState<CrmTab>('contacts');
@@ -75,24 +78,25 @@ export const PortalStatusCard: React.FC<PortalStatusCardProps> = ({
   const [pageCursorHistory, setPageCursorHistory] = useState<string[]>([]);
   const [currentCursor, setCurrentCursor] = useState<string | undefined>(undefined);
 
-  // Connect Modal states
+  // Connect Modal state (OAuth 2.0 only — no manual API keys/PATs)
   const [isConnectModalOpen, setIsConnectModalOpen] = useState(false);
-  const [connectTab, setConnectTab] = useState<'OAUTH' | 'DIRECT'>('OAUTH');
-  const [manualPortalId, setManualPortalId] = useState('');
-  const [manualPortalName, setManualPortalName] = useState('');
-  const [manualToken, setManualToken] = useState('');
-  const [manualUser, setManualUser] = useState('');
-  const [isAddingManual, setIsAddingManual] = useState(false);
 
-  // Active query tracker to prevent race conditions
-  const activePortalQueryRef = useRef<string>('');
+  // Dedicated request trackers & AbortControllers to prevent race conditions on rapid switching
+  const selectedPortalRef = useRef<string>('');
+  const metricsAbortRef = useRef<AbortController | null>(null);
+  const recordsAbortRef = useRef<AbortController | null>(null);
+  const diagnosticsAbortRef = useRef<AbortController | null>(null);
 
   // Sync with prop when parent updates
   useEffect(() => {
     if (propActivePortalId && propActivePortalId !== selectedPortalId) {
       setSelectedPortalId(propActivePortalId);
     }
-  }, [propActivePortalId]);
+  }, [propActivePortalId, selectedPortalId]);
+
+  useEffect(() => {
+    selectedPortalRef.current = selectedPortalId;
+  }, [selectedPortalId]);
 
   // Load connections from server
   const fetchConnections = useCallback(async () => {
@@ -111,6 +115,7 @@ export const PortalStatusCard: React.FC<PortalStatusCardProps> = ({
 
         if (resolvedActive) {
           setSelectedPortalId(resolvedActive);
+          selectedPortalRef.current = resolvedActive;
           const match = list.find((c) => c.portalId === resolvedActive);
           if (match && onActivePortalChange) {
             onActivePortalChange(match.portalId, match.portalName);
@@ -130,39 +135,81 @@ export const PortalStatusCard: React.FC<PortalStatusCardProps> = ({
 
   const activeConnection = connections.find((c) => c.portalId === selectedPortalId) || null;
 
-  // Fetch Live Metrics for active portal (Strict Isolation)
+  // Fetch Live Metrics for active portal (Strict Isolation + AbortController)
   const fetchLiveMetrics = useCallback(async (portalId: string) => {
+    metricsAbortRef.current?.abort();
     if (!portalId) {
       setUnifiedMetrics(null);
+      setMetricsErrorCode(null);
       return;
     }
-    activePortalQueryRef.current = portalId;
+
+    const controller = new AbortController();
+    metricsAbortRef.current = controller;
     setIsLoadingMetrics(true);
     setMetricsError(null);
+    setMetricsErrorCode(null);
 
     try {
-      const res = await fetch(`/api/hubspot/metrics?portalId=${encodeURIComponent(portalId)}`);
-      if (activePortalQueryRef.current !== portalId) return; // Prevent race conditions
+      const res = await fetch(`/api/hubspot/metrics?portalId=${encodeURIComponent(portalId)}`, {
+        signal: controller.signal,
+      });
+      if (selectedPortalRef.current !== portalId) return;
 
       const data = await res.json();
-      if (res.ok && data.success && data.metrics) {
+      if (res.ok && data.success && data.metrics && String(data.portalId) === String(portalId)) {
         setUnifiedMetrics(data.metrics);
+        if (data.metrics.diagnostics) {
+          setDiagnostics(data.metrics.diagnostics);
+        }
       } else {
         setUnifiedMetrics(null);
-        if (data.error === 'NEEDS_REAUTH') {
-          setMetricsError(`HubSpot portal #${portalId} requires authentication.`);
+        setMetricsErrorCode(data.error || 'METRICS_FETCH_ERROR');
+        if (data.error === 'NEEDS_REAUTH' || res.status === 401) {
+          setMetricsError(`HubSpot portal #${portalId} requires OAuth authentication. Please reconnect.`);
+        } else if (data.error === 'PORTAL_IDENTITY_MISMATCH') {
+          setMetricsError(data.message || 'Token portal mismatch detected. Request blocked.');
         } else {
-          setMetricsError(data.error || 'Failed to fetch live CRM metrics.');
+          setMetricsError(data.message || data.error || 'Unable to Fetch Data');
         }
       }
     } catch (err: any) {
-      if (activePortalQueryRef.current === portalId) {
+      if (err.name !== 'AbortError' && selectedPortalRef.current === portalId) {
         setUnifiedMetrics(null);
-        setMetricsError(err.message || 'Network error fetching metrics.');
+        setMetricsErrorCode('NETWORK_ERROR');
+        setMetricsError(err.message || 'Unable to Fetch Data');
       }
     } finally {
-      if (activePortalQueryRef.current === portalId) {
+      if (selectedPortalRef.current === portalId && !controller.signal.aborted) {
         setIsLoadingMetrics(false);
+      }
+    }
+  }, []);
+
+  const fetchDiagnostics = useCallback(async (portalId: string) => {
+    diagnosticsAbortRef.current?.abort();
+    if (!portalId) {
+      setDiagnostics(null);
+      return;
+    }
+    const controller = new AbortController();
+    diagnosticsAbortRef.current = controller;
+    setIsLoadingDiagnostics(true);
+
+    try {
+      const res = await fetch(`/api/hubspot/diagnostics?portalId=${encodeURIComponent(portalId)}`, {
+        signal: controller.signal,
+      });
+      if (selectedPortalRef.current !== portalId) return;
+      const data = await res.json();
+      if (data.diagnostics) {
+        setDiagnostics(data.diagnostics);
+      }
+    } catch {
+      // Handled gracefully
+    } finally {
+      if (selectedPortalRef.current === portalId && !controller.signal.aborted) {
+        setIsLoadingDiagnostics(false);
       }
     }
   }, []);
@@ -170,11 +217,18 @@ export const PortalStatusCard: React.FC<PortalStatusCardProps> = ({
   // Fetch Live Tabular Records (Contacts, Companies, Deals, Pipelines)
   const fetchLiveRecords = useCallback(
     async (portalId: string, objectType: CrmTab, cursor?: string) => {
+      if (objectType === 'diagnostics') {
+        fetchDiagnostics(portalId);
+        return;
+      }
+
+      recordsAbortRef.current?.abort();
       if (!portalId) {
         setTabRecords([]);
         return;
       }
-      activePortalQueryRef.current = portalId;
+      const controller = new AbortController();
+      recordsAbortRef.current = controller;
       setIsLoadingRecords(true);
       setTabError(null);
 
@@ -188,11 +242,13 @@ export const PortalStatusCard: React.FC<PortalStatusCardProps> = ({
           queryParams.append('after', cursor);
         }
 
-        const res = await fetch(`/api/hubspot/records?${queryParams.toString()}`);
-        if (activePortalQueryRef.current !== portalId) return; // Race condition check
+        const res = await fetch(`/api/hubspot/records?${queryParams.toString()}`, {
+          signal: controller.signal,
+        });
+        if (selectedPortalRef.current !== portalId) return;
 
         const data = await res.json();
-        if (res.ok && data.success) {
+        if (res.ok && data.success && String(data.portalId) === String(portalId)) {
           setTabRecords(data.results || []);
           setTabPaging(data.paging);
           if (data.owners) {
@@ -201,52 +257,63 @@ export const PortalStatusCard: React.FC<PortalStatusCardProps> = ({
         } else {
           setTabRecords([]);
           setTabPaging(undefined);
-          setTabError(data.message || data.error || `Unable to retrieve ${objectType}.`);
+          setTabError(data.message || data.error || `Unable to Fetch ${objectType}.`);
         }
       } catch (err: any) {
-        if (activePortalQueryRef.current === portalId) {
+        if (err.name !== 'AbortError' && selectedPortalRef.current === portalId) {
           setTabRecords([]);
           setTabPaging(undefined);
-          setTabError(err.message || 'Failed to connect to HubSpot API.');
+          setTabError(err.message || 'Unable to Fetch Data.');
         }
       } finally {
-        if (activePortalQueryRef.current === portalId) {
+        if (selectedPortalRef.current === portalId && !controller.signal.aborted) {
           setIsLoadingRecords(false);
         }
       }
     },
-    []
+    [fetchDiagnostics]
   );
 
-  // Trigger metrics and record fetch whenever active portal or tab changes
+  // Trigger metrics fetch whenever active portal changes
   useEffect(() => {
     if (selectedPortalId) {
       fetchLiveMetrics(selectedPortalId);
-      setCurrentCursor(undefined);
-      setPageCursorHistory([]);
-      fetchLiveRecords(selectedPortalId, activeTab);
     }
+    return () => {
+      metricsAbortRef.current?.abort();
+    };
   }, [selectedPortalId, fetchLiveMetrics]);
 
+  // Trigger record or diagnostics fetch whenever active portal or tab changes
   useEffect(() => {
     if (selectedPortalId) {
       setCurrentCursor(undefined);
       setPageCursorHistory([]);
       fetchLiveRecords(selectedPortalId, activeTab);
     }
+    return () => {
+      recordsAbortRef.current?.abort();
+    };
   }, [activeTab, selectedPortalId, fetchLiveRecords]);
 
-  // Handle account selection
+  // Handle account selection (cancels previous requests + clears stale data immediately)
   const handleSelectAccount = async (targetPortalId: string) => {
     setIsDropdownOpen(false);
     if (targetPortalId === selectedPortalId) return;
 
-    // Immediately clear previous account data to prevent cross-account display
+    // Cancel any in-flight fetches for previous portal immediately
+    metricsAbortRef.current?.abort();
+    recordsAbortRef.current?.abort();
+    diagnosticsAbortRef.current?.abort();
+
+    selectedPortalRef.current = targetPortalId;
     setSelectedPortalId(targetPortalId);
     setUnifiedMetrics(null);
+    setDiagnostics(null);
     setTabRecords([]);
     setTabPaging(undefined);
     setMetricsError(null);
+    setMetricsErrorCode(null);
     setTabError(null);
 
     const targetAccount = connections.find((c) => c.portalId === targetPortalId);
@@ -340,47 +407,6 @@ export const PortalStatusCard: React.FC<PortalStatusCardProps> = ({
     }
   };
 
-  // Direct Manual Add
-  const handleAddManualPortal = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!manualPortalId.trim()) return;
-
-    setIsAddingManual(true);
-    try {
-      const res = await fetch('/api/hubspot/connections', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          action: 'add_portal',
-          targetPortalId: manualPortalId.trim(),
-          portalName: manualPortalName.trim() || `HubSpot Account #${manualPortalId.trim()}`,
-          accessToken: manualToken.trim() || undefined,
-          connectedUser: manualUser.trim() || 'Authorized User',
-        }),
-      });
-
-      if (res.ok) {
-        const data = await res.json();
-        setIsConnectModalOpen(false);
-        setManualPortalId('');
-        setManualPortalName('');
-        setManualToken('');
-        setManualUser('');
-        await fetchConnections();
-        handleSelectAccount(data.portalId);
-        setSyncNotice(`Added and activated HubSpot Portal #${data.portalId}.`);
-        setTimeout(() => setSyncNotice(null), 4000);
-      } else {
-        const err = await res.json();
-        alert(err.message || 'Failed to add connection.');
-      }
-    } catch (err: any) {
-      alert(`Error: ${err.message}`);
-    } finally {
-      setIsAddingManual(false);
-    }
-  };
-
   const formatCurrency = (val: number | null | undefined) => {
     if (val == null) return '$0';
     return new Intl.NumberFormat('en-US', {
@@ -454,19 +480,18 @@ export const PortalStatusCard: React.FC<PortalStatusCardProps> = ({
                     <span>Portal ID: {selectedPortalId || '—'}</span>
                     {(activeConnection || selectedPortalId) && (
                       <span
-                        className={`inline-flex items-center px-1.5 py-0.2 rounded text-[10px] font-medium ${
-                          activeConnection?.status === 'CONNECTED' || (!activeConnection && unifiedMetrics !== null)
-                            ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20'
-                            : activeConnection?.status === 'NEEDS_REAUTH'
+                        className={`inline-flex items-center px-1.5 py-0.2 rounded text-[10px] font-medium ${activeConnection?.status === 'CONNECTED' || (!activeConnection && unifiedMetrics !== null)
+                          ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20'
+                          : activeConnection?.status === 'NEEDS_REAUTH'
                             ? 'bg-amber-500/10 text-amber-400 border border-amber-500/20'
                             : 'bg-red-500/10 text-red-400 border border-red-500/20'
-                        }`}
+                          }`}
                       >
                         {activeConnection?.status === 'CONNECTED' || (!activeConnection && unifiedMetrics !== null)
                           ? 'CONNECTED'
                           : activeConnection?.status === 'NEEDS_REAUTH'
-                          ? 'NEEDS REAUTH'
-                          : 'DISCONNECTED'}
+                            ? 'NEEDS REAUTH'
+                            : 'DISCONNECTED'}
                       </span>
                     )}
                   </div>
@@ -489,9 +514,8 @@ export const PortalStatusCard: React.FC<PortalStatusCardProps> = ({
                       <div
                         key={c.portalId}
                         onClick={() => handleSelectAccount(c.portalId)}
-                        className={`flex items-center justify-between px-4 py-3 cursor-pointer transition ${
-                          isSelected ? 'bg-orange-500/10' : 'hover:bg-white/5'
-                        }`}
+                        className={`flex items-center justify-between px-4 py-3 cursor-pointer transition ${isSelected ? 'bg-orange-500/10' : 'hover:bg-white/5'
+                          }`}
                       >
                         <div className="min-w-0 pr-3">
                           <div className="flex items-center gap-2">
@@ -510,15 +534,15 @@ export const PortalStatusCard: React.FC<PortalStatusCardProps> = ({
                                 c.status === 'CONNECTED'
                                   ? 'text-emerald-400'
                                   : c.status === 'NEEDS_REAUTH'
-                                  ? 'text-amber-400'
-                                  : 'text-red-400'
+                                    ? 'text-amber-400'
+                                    : 'text-red-400'
                               }
                             >
                               {c.status === 'CONNECTED'
                                 ? 'Connected'
                                 : c.status === 'NEEDS_REAUTH'
-                                ? 'Needs Reauth'
-                                : 'Disconnected'}
+                                  ? 'Needs Reauth'
+                                  : 'Disconnected'}
                             </span>
                           </div>
                         </div>
@@ -579,28 +603,27 @@ export const PortalStatusCard: React.FC<PortalStatusCardProps> = ({
               <div className="text-[11px] font-medium uppercase tracking-wider text-slate-400">Connection Status</div>
               <div className="text-sm font-semibold mt-1 flex items-center gap-1.5">
                 <span
-                  className={`w-2 h-2 rounded-full ${
-                    activeConnection.status === 'CONNECTED'
-                      ? 'bg-emerald-500'
-                      : activeConnection.status === 'NEEDS_REAUTH'
+                  className={`w-2 h-2 rounded-full ${activeConnection.status === 'CONNECTED'
+                    ? 'bg-emerald-500'
+                    : activeConnection.status === 'NEEDS_REAUTH'
                       ? 'bg-amber-500'
                       : 'bg-red-500'
-                  }`}
+                    }`}
                 />
                 <span
                   className={
                     activeConnection.status === 'CONNECTED'
                       ? 'text-emerald-400'
                       : activeConnection.status === 'NEEDS_REAUTH'
-                      ? 'text-amber-400'
-                      : 'text-red-400'
+                        ? 'text-amber-400'
+                        : 'text-red-400'
                   }
                 >
                   {activeConnection.status === 'CONNECTED'
                     ? 'Connected (Live)'
                     : activeConnection.status === 'NEEDS_REAUTH'
-                    ? 'Needs Re-authorization'
-                    : 'Disconnected'}
+                      ? 'Needs Re-authorization'
+                      : 'Disconnected'}
                 </span>
               </div>
             </div>
@@ -627,10 +650,10 @@ export const PortalStatusCard: React.FC<PortalStatusCardProps> = ({
             </div>
           </div>
           <button
-            onClick={() => (window.location.href = '/api/integrations/hubspot/mcp/authorize')}
+            onClick={() => (window.location.href = '/api/auth/hubspot/authorize')}
             className="px-3.5 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-xs whitespace-nowrap transition active:scale-95"
           >
-            Authorize with HubSpot
+            Authorize with HubSpot OAuth 2.0
           </button>
         </div>
       )}
@@ -745,7 +768,7 @@ export const PortalStatusCard: React.FC<PortalStatusCardProps> = ({
             </div>
           </div>
 
-          {/* 5. Total Deal Pipelines */}
+          {/* 5. Total Deal & Ticket Pipelines */}
           <div className="bg-[#0F1626] border border-white/10 rounded-xl p-4 shadow-md">
             <div className="flex items-center justify-between text-slate-400">
               <span className="text-xs font-medium">Deal Pipelines</span>
@@ -757,17 +780,26 @@ export const PortalStatusCard: React.FC<PortalStatusCardProps> = ({
               ) : unifiedMetrics?.dealPipelines?.status === 'verified' ? (
                 unifiedMetrics.dealPipelines.total ?? '0'
               ) : (
-                <span className="text-xs text-slate-400 font-normal">Unavailable</span>
+                <span className="text-xs text-amber-400 font-normal">
+                  {unifiedMetrics?.dealPipelines?.status === 'permission_denied'
+                    ? 'Permission Required'
+                    : metricsErrorCode === 'NEEDS_REAUTH'
+                      ? 'Reconnect HubSpot'
+                      : 'Unable to Fetch Data'}
+                </span>
               )}
             </div>
-            <div className="text-[11px] text-slate-400 mt-1">
-              {unifiedMetrics?.dealPipelines?.totalStages != null
-                ? `${unifiedMetrics.dealPipelines.totalStages} Total Stages`
-                : 'Pipeline schema'}
+            <div className="text-[11px] text-slate-400 mt-1 truncate">
+              {unifiedMetrics?.dealPipelines?.status === 'verified'
+                ? `${unifiedMetrics.dealPipelines.totalStages ?? 0} Deal Stages • ${unifiedMetrics.ticketPipelines?.status === 'verified'
+                  ? `${unifiedMetrics.ticketPipelines.total ?? 0} Ticket Pipe(s)`
+                  : 'Ticket Pipe N/A'
+                }`
+                : 'GET /crm/v3/pipelines/deals'}
             </div>
           </div>
 
-          {/* 6. Active Workflows */}
+          {/* 6. Active & Total Workflows */}
           <div className="bg-[#0F1626] border border-white/10 rounded-xl p-4 shadow-md">
             <div className="flex items-center justify-between text-slate-400">
               <span className="text-xs font-medium">Workflows</span>
@@ -777,15 +809,23 @@ export const PortalStatusCard: React.FC<PortalStatusCardProps> = ({
               {isLoadingMetrics ? (
                 <div className="h-7 w-12 bg-white/5 animate-pulse rounded" />
               ) : unifiedMetrics?.workflows?.status === 'verified' ? (
-                (unifiedMetrics.workflows.active ?? unifiedMetrics.workflows.total) ?? '0'
+                unifiedMetrics.workflows.total ?? '0'
               ) : (
-                <span className="text-xs text-slate-400 font-normal">
-                  {unifiedMetrics?.workflows?.status === 'permission_denied' ? 'Scope Limited' : 'Unavailable'}
+                <span className="text-xs text-amber-400 font-normal">
+                  {unifiedMetrics?.workflows?.status === 'permission_denied'
+                    ? 'Permission Required'
+                    : metricsErrorCode === 'NEEDS_REAUTH'
+                      ? 'Reconnect HubSpot'
+                      : 'Unable to Fetch Data'}
                 </span>
               )}
             </div>
-            <div className="text-[11px] text-slate-400 mt-1">
-              {unifiedMetrics?.workflows?.status === 'permission_denied' ? 'OAuth Scope Limited' : 'Automation Hub'}
+            <div className="text-[11px] text-slate-400 mt-1 truncate">
+              {unifiedMetrics?.workflows?.status === 'verified'
+                ? `${unifiedMetrics.workflows.active ?? 0} Active / ${unifiedMetrics.workflows.inactive ?? 0} Inactive`
+                : unifiedMetrics?.workflows?.status === 'permission_denied'
+                  ? 'Requires automation scope'
+                  : 'Automation v4 API'}
             </div>
           </div>
         </div>
@@ -794,20 +834,19 @@ export const PortalStatusCard: React.FC<PortalStatusCardProps> = ({
       {/* E. CRM DATA TABS (Contacts | Companies | Deals | Pipelines) */}
       <div className="bg-[#0F1626] border border-white/10 rounded-2xl p-5 shadow-xl">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-white/5 pb-4">
-          <div className="flex items-center gap-2">
-            {(['contacts', 'companies', 'deals', 'pipelines'] as CrmTab[]).map((tab) => {
+          <div className="flex flex-wrap items-center gap-2">
+            {(['contacts', 'companies', 'deals', 'pipelines', 'diagnostics'] as CrmTab[]).map((tab) => {
               const isActive = activeTab === tab;
               return (
                 <button
                   key={tab}
                   onClick={() => setActiveTab(tab)}
-                  className={`px-3.5 py-1.5 rounded-lg text-xs font-medium capitalize transition ${
-                    isActive
-                      ? 'bg-orange-500 text-white shadow-md shadow-orange-500/20'
-                      : 'bg-white/5 text-slate-400 hover:text-white hover:bg-white/10'
-                  }`}
+                  className={`px-3.5 py-1.5 rounded-lg text-xs font-medium capitalize transition ${isActive
+                    ? 'bg-orange-500 text-white shadow-md shadow-orange-500/20'
+                    : 'bg-white/5 text-slate-400 hover:text-white hover:bg-white/10'
+                    }`}
                 >
-                  {tab}
+                  {tab === 'diagnostics' ? 'Connection Diagnostics' : tab}
                 </button>
               );
             })}
@@ -850,7 +889,7 @@ export const PortalStatusCard: React.FC<PortalStatusCardProps> = ({
               <div className="text-xs text-slate-400 mt-1 max-w-md mx-auto">{tabError}</div>
               {activeConnection?.status === 'NEEDS_REAUTH' && (
                 <button
-                  onClick={() => (window.location.href = '/api/integrations/hubspot/mcp/authorize')}
+                  onClick={() => (window.location.href = '/api/auth/hubspot/authorize')}
                   className="mt-4 px-4 py-2 rounded-xl bg-orange-600 hover:bg-orange-500 text-white text-xs font-semibold transition"
                 >
                   Reconnect Account
@@ -945,14 +984,21 @@ export const PortalStatusCard: React.FC<PortalStatusCardProps> = ({
                 </table>
               )}
 
-              {/* TAB 4: PIPELINES */}
+              {/* TAB 4: PIPELINES (DEAL & TICKET PIPELINES) */}
               {activeTab === 'pipelines' && (
                 <div className="space-y-4 py-2">
                   {tabRecords.map((p) => (
-                    <div key={p.id} className="p-4 bg-[#090D16] border border-white/5 rounded-xl">
+                    <div key={`${p.objectType || 'Deals'}_${p.id}`} className="p-4 bg-[#090D16] border border-white/5 rounded-xl">
                       <div className="flex items-center justify-between pb-3 border-b border-white/5">
-                        <div className="font-semibold text-white text-sm">{p.label}</div>
-                        <span className="text-xs text-slate-400 font-mono">ID: {p.id}</span>
+                        <div className="flex items-center gap-2">
+                          <span className="px-2 py-0.5 rounded bg-cyan-500/10 text-cyan-300 border border-cyan-500/20 text-[10px] font-semibold uppercase">
+                            {p.objectType || 'Deals'}
+                          </span>
+                          <div className="font-semibold text-white text-sm">{p.label}</div>
+                        </div>
+                        <span className="text-xs text-slate-400 font-mono">
+                          ID: {p.id} • {(p.stages || []).length} stages
+                        </span>
                       </div>
                       <div className="mt-3 flex flex-wrap gap-2">
                         {(p.stages || []).map((stage: any, idx: number) => (
@@ -974,12 +1020,137 @@ export const PortalStatusCard: React.FC<PortalStatusCardProps> = ({
                   ))}
                 </div>
               )}
+
+              {/* TAB 5: INTEGRATION DIAGNOSTICS */}
+              {activeTab === 'diagnostics' && (
+                <div className="space-y-4 text-xs">
+                  {isLoadingDiagnostics ? (
+                    <div className="py-10 flex items-center justify-center gap-2 text-slate-400">
+                      <RefreshCw className="w-4 h-4 animate-spin text-orange-400" />
+                      <span>Running live token &amp; API diagnostics...</span>
+                    </div>
+                  ) : diagnostics ? (
+                    <div className="space-y-4">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                        <div className="p-3 rounded-xl bg-[#090D16] border border-white/10">
+                          <div className="text-[10px] text-slate-400 uppercase">Selected Portal ID</div>
+                          <div className="font-mono text-white font-bold mt-1">#{diagnostics.requestedPortalId}</div>
+                        </div>
+                        <div className="p-3 rounded-xl bg-[#090D16] border border-white/10">
+                          <div className="text-[10px] text-slate-400 uppercase">Token Verified Hub ID</div>
+                          <div className="font-mono text-white font-bold mt-1 flex items-center gap-2">
+                            <span>{diagnostics.verifiedTokenHubId ? `#${diagnostics.verifiedTokenHubId}` : 'Unverified'}</span>
+                            <span
+                              className={`px-1.5 py-0.5 rounded text-[10px] ${diagnostics.identityMatch
+                                ? 'bg-emerald-500/15 text-emerald-400'
+                                : 'bg-red-500/15 text-red-400'
+                                }`}
+                            >
+                              {diagnostics.identityMatch ? 'MATCH' : 'MISMATCH'}
+                            </span>
+                          </div>
+                        </div>
+                        <div className="p-3 rounded-xl bg-[#090D16] border border-white/10">
+                          <div className="text-[10px] text-slate-400 uppercase">Deal / Ticket Pipelines</div>
+                          <div className="text-white font-bold mt-1">
+                            {diagnostics.dealPipelinesCount ?? 'N/A'} Deals / {diagnostics.ticketPipelinesCount ?? 'N/A'} Tickets
+                          </div>
+                        </div>
+                        <div className="p-3 rounded-xl bg-[#090D16] border border-white/10">
+                          <div className="text-[10px] text-slate-400 uppercase">Pagination Status</div>
+                          <div className="text-emerald-400 font-medium mt-1">{diagnostics.paginationStatus}</div>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                        <div className="p-4 rounded-xl bg-[#090D16] border border-white/10 space-y-2">
+                          <div className="font-semibold text-white">Deal Pipelines Returned ({diagnostics.dealPipelinesReturned.length})</div>
+                          {diagnostics.dealPipelinesReturned.length === 0 ? (
+                            <div className="text-slate-400">None returned (check crm.schemas.deals.read scope).</div>
+                          ) : (
+                            diagnostics.dealPipelinesReturned.map((p) => (
+                              <div key={p.id} className="flex justify-between text-slate-300 font-mono text-[11px]">
+                                <span>{p.label} ({p.id})</span>
+                                <span>{p.stagesCount} stages</span>
+                              </div>
+                            ))
+                          )}
+                          <div className="font-semibold text-white pt-2 border-t border-white/5">
+                            Ticket Pipelines Returned ({diagnostics.ticketPipelinesReturned.length})
+                          </div>
+                          {diagnostics.ticketPipelinesReturned.length === 0 ? (
+                            <div className="text-slate-400">None returned.</div>
+                          ) : (
+                            diagnostics.ticketPipelinesReturned.map((p) => (
+                              <div key={p.id} className="flex justify-between text-slate-300 font-mono text-[11px]">
+                                <span>{p.label} ({p.id})</span>
+                                <span>{p.stagesCount} stages</span>
+                              </div>
+                            ))
+                          )}
+                        </div>
+
+                        <div className="p-4 rounded-xl bg-[#090D16] border border-white/10 space-y-2">
+                          <div className="font-semibold text-white">Granted Scopes ({diagnostics.grantedScopes.length})</div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {diagnostics.grantedScopes.map((sc) => (
+                              <span key={sc} className="px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-300 font-mono text-[10px]">
+                                {sc}
+                              </span>
+                            ))}
+                          </div>
+                          {diagnostics.missingRecommendedScopes.length > 0 && (
+                            <div className="pt-2 border-t border-white/5">
+                              <div className="font-semibold text-amber-400 mb-1">Missing Recommended Scopes</div>
+                              <div className="flex flex-wrap gap-1.5">
+                                {diagnostics.missingRecommendedScopes.map((sc) => (
+                                  <span key={sc} className="px-2 py-0.5 rounded bg-amber-500/10 text-amber-300 font-mono text-[10px]">
+                                    {sc}
+                                  </span>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="p-4 rounded-xl bg-[#090D16] border border-white/10 space-y-2">
+                        <div className="flex items-center justify-between">
+                          <span className="font-semibold text-white">API Endpoints &amp; Versions Queried</span>
+                          <span className="text-[11px] text-slate-400 font-mono">
+                            Last Success: {diagnostics.lastSuccessfulApiRequest || '—'}
+                          </span>
+                        </div>
+                        <div className="space-y-1">
+                          {diagnostics.apiEndpointsUsed.map((ep, i) => (
+                            <div key={i} className="flex items-center justify-between font-mono text-[11px] text-slate-300">
+                              <span>{ep.endpoint} ({ep.version})</span>
+                              <span className={Number(ep.status) < 300 ? 'text-emerald-400' : 'text-amber-400'}>
+                                HTTP {ep.status} {ep.paginated ? '• Paginated' : ''}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                        {diagnostics.errors.length > 0 && (
+                          <div className="pt-2 border-t border-white/5 text-red-400 space-y-0.5">
+                            {diagnostics.errors.map((e, i) => (
+                              <div key={i}>• {e}</div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="py-8 text-center text-slate-400">Select a connected portal to view diagnostics.</div>
+                  )}
+                </div>
+              )}
             </div>
           )}
         </div>
       </div>
 
-      {/* CONNECT HUBSPOT ACCOUNT MODAL */}
+      {/* CONNECT HUBSPOT ACCOUNT MODAL (OAUTH 2.0 ONLY — NO API KEYS OR PATS) */}
       {isConnectModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-fade-in">
           <div className="bg-[#0F1626] border border-white/10 rounded-2xl w-full max-w-md p-6 shadow-2xl relative">
@@ -992,117 +1163,29 @@ export const PortalStatusCard: React.FC<PortalStatusCardProps> = ({
 
             <h3 className="text-lg font-bold text-white tracking-tight">Connect HubSpot Account</h3>
             <p className="text-xs text-slate-400 mt-1">
-              Connect any HubSpot portal dynamically via Official OAuth 2.0 or Direct Token.
+              Connect any HubSpot portal securely using HubSpot&apos;s official OAuth 2.0 authorization screen. No manual API keys required.
             </p>
 
-            <div className="flex rounded-xl bg-[#090D16] p-1 border border-white/10 mt-4">
+            <div className="mt-5 space-y-4">
+              <div className="p-4 bg-white/5 rounded-xl border border-white/5 text-xs text-slate-300 space-y-2">
+                <div className="flex items-center gap-2 text-orange-400 font-semibold">
+                  <ShieldCheck className="w-4 h-4" />
+                  <span>Official HubSpot OAuth 2.0 Authorization</span>
+                </div>
+                <p className="text-slate-400 text-[11px] leading-relaxed">
+                  You will be redirected to HubSpot&apos;s consent screen to choose your portal and approve CRM, Pipelines, and Workflows permissions. Tokens are encrypted server-side with AES-256-GCM and refreshed automatically.
+                </p>
+              </div>
+
               <button
                 type="button"
-                onClick={() => setConnectTab('OAUTH')}
-                className={`flex-1 py-2 text-xs font-semibold rounded-lg transition ${
-                  connectTab === 'OAUTH'
-                    ? 'bg-orange-600 text-white shadow-sm'
-                    : 'text-slate-400 hover:text-white'
-                }`}
+                onClick={() => (window.location.href = '/api/auth/hubspot/authorize')}
+                className="w-full flex items-center justify-center gap-2 py-3 px-4 rounded-xl bg-orange-600 hover:bg-orange-500 text-white text-sm font-semibold transition shadow-lg shadow-orange-600/20 active:scale-95"
               >
-                HubSpot OAuth 2.0
-              </button>
-              <button
-                type="button"
-                onClick={() => setConnectTab('DIRECT')}
-                className={`flex-1 py-2 text-xs font-semibold rounded-lg transition ${
-                  connectTab === 'DIRECT'
-                    ? 'bg-orange-600 text-white shadow-sm'
-                    : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                Direct Portal Connect
+                <span>Connect with HubSpot OAuth 2.0</span>
+                <ExternalLink className="w-4 h-4" />
               </button>
             </div>
-
-            {connectTab === 'OAUTH' ? (
-              <div className="mt-5 space-y-4">
-                <div className="p-3.5 bg-white/5 rounded-xl border border-white/5 text-xs text-slate-300 space-y-2">
-                  <div className="flex items-center gap-2 text-orange-400 font-semibold">
-                    <ShieldCheck className="w-4 h-4" />
-                    <span>Official HubSpot App Authorization</span>
-                  </div>
-                  <p className="text-slate-400 text-[11px] leading-relaxed">
-                    Authenticate via HubSpot&apos;s standard OAuth flow with PKCE S256 encryption. You can choose which portal from your HubSpot account to authorize.
-                  </p>
-                </div>
-
-                <button
-                  type="button"
-                  onClick={() => (window.location.href = '/api/integrations/hubspot/mcp/authorize')}
-                  className="w-full flex items-center justify-center gap-2 py-3 px-4 rounded-xl bg-orange-600 hover:bg-orange-500 text-white text-sm font-semibold transition shadow-lg shadow-orange-600/20 active:scale-95"
-                >
-                  <span>Authorize with HubSpot OAuth</span>
-                  <ExternalLink className="w-4 h-4" />
-                </button>
-              </div>
-            ) : (
-              <form onSubmit={handleAddManualPortal} className="mt-4 space-y-3">
-                <div>
-                  <label className="block text-xs font-semibold text-slate-400 mb-1">
-                    HubSpot Portal ID <span className="text-red-400">*</span>
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    placeholder="e.g. 39611297"
-                    value={manualPortalId}
-                    onChange={(e) => setManualPortalId(e.target.value)}
-                    className="w-full px-3 py-2 bg-[#090D16] border border-white/10 rounded-xl text-sm text-white placeholder-slate-500 focus:outline-none focus:border-orange-500"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs font-semibold text-slate-400 mb-1">Account Display Name</label>
-                  <input
-                    type="text"
-                    placeholder="e.g. HuboExperts Production"
-                    value={manualPortalName}
-                    onChange={(e) => setManualPortalName(e.target.value)}
-                    className="w-full px-3 py-2 bg-[#090D16] border border-white/10 rounded-xl text-sm text-white placeholder-slate-500 focus:outline-none focus:border-orange-500"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs font-semibold text-slate-400 mb-1">
-                    Access Token / Private App Token (PAT)
-                  </label>
-                  <input
-                    type="password"
-                    placeholder="pat-na1-... or access token"
-                    value={manualToken}
-                    onChange={(e) => setManualToken(e.target.value)}
-                    className="w-full px-3 py-2 bg-[#090D16] border border-white/10 rounded-xl text-sm text-white placeholder-slate-500 focus:outline-none focus:border-orange-500"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs font-semibold text-slate-400 mb-1">Authorized User Email</label>
-                  <input
-                    type="email"
-                    placeholder="e.g. user@company.com"
-                    value={manualUser}
-                    onChange={(e) => setManualUser(e.target.value)}
-                    className="w-full px-3 py-2 bg-[#090D16] border border-white/10 rounded-xl text-sm text-white placeholder-slate-500 focus:outline-none focus:border-orange-500"
-                  />
-                </div>
-
-                <div className="pt-2">
-                  <button
-                    type="submit"
-                    disabled={isAddingManual}
-                    className="w-full py-2.5 px-4 rounded-xl bg-orange-600 hover:bg-orange-500 text-white text-sm font-semibold transition disabled:opacity-50"
-                  >
-                    {isAddingManual ? 'Connecting...' : 'Connect Portal'}
-                  </button>
-                </div>
-              </form>
-            )}
           </div>
         </div>
       )}

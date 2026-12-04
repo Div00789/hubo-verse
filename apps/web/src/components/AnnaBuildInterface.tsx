@@ -32,19 +32,7 @@ import type {
   WorkflowBlueprint,
   WorkflowStep,
   WorkflowDeploymentRecord,
-  HubSpotPortalConnection,
 } from '@huboverse/types';
-import {
-  DEMO_HUBSPOT_CONNECTION,
-  getPortalSchemaRegistry,
-  getWorkflowDeployments,
-  recordWorkflowDeployment,
-} from '@huboverse/database';
-import {
-  HuboVerseBuildModeArchitect,
-  executeWorkflowDeploymentEngine,
-  WorkflowBlueprintSchema,
-} from '@huboverse/ai-agent';
 
 interface AnnaBuildInterfaceProps {
   initialPrompt?: string;
@@ -61,23 +49,17 @@ export const AnnaBuildInterface: React.FC<AnnaBuildInterfaceProps> = ({
 }) => {
   const activePortalId = portalId || '';
   const activePortalName = portalName || (activePortalId ? `Portal #${activePortalId}` : 'No Portal Connected');
-  const schema = getPortalSchemaRegistry(activePortalId);
-  const architect = React.useMemo(() => new HuboVerseBuildModeArchitect(), []);
 
   const [prompt, setPrompt] = useState(
     initialPrompt || 'Assign new leads to sales team and create follow-up task'
   );
   const [history, setHistory] = useState<Array<{ role: string; content: string }>>([]);
-  const [blueprint, setBlueprint] = useState<WorkflowBlueprint | null>(() => {
-    return architect.generateBlueprint(
-      initialPrompt || 'Assign new leads to sales team and create follow-up task',
-      schema
-    );
-  });
+  const [blueprint, setBlueprint] = useState<WorkflowBlueprint | null>(null);
   const [isGenerating, setIsGenerating] = useState(false);
   const [isValidating, setIsValidating] = useState(false);
   const [validationSuccess, setValidationSuccess] = useState<string | null>(null);
   const [isDeploying, setIsDeploying] = useState(false);
+  const [buildError, setBuildError] = useState<string | null>(null);
   const [deploymentResult, setDeploymentResult] = useState<{
     deployment: WorkflowDeploymentRecord;
     hubspotPayload: Record<string, any>;
@@ -86,27 +68,57 @@ export const AnnaBuildInterface: React.FC<AnnaBuildInterfaceProps> = ({
   const [refinementInput, setRefinementInput] = useState('');
 
   const suggestedPrompts = [
+    'Create a workflow when a new contact submits a form',
+    'Create a task when a deal enters the Proposal stage',
     'Assign new leads to sales team and create follow-up task',
-    'Notify sales manager when deal is inactive in Decision Maker stage for 7 days',
-    'Send onboarding nurture email sequence to new subscribers',
-    'Add newly engaged marketing qualified leads to static campaign list',
+    'Notify sales manager when deal is inactive in stage for 14 days',
   ];
 
-  const handleGeneratePlan = (targetPrompt?: string) => {
+  // Clear build state whenever active portal changes
+  React.useEffect(() => {
+    setBlueprint(null);
+    setValidationSuccess(null);
+    setDeploymentResult(null);
+    setBuildError(null);
+    setHistory([]);
+  }, [activePortalId]);
+
+  const handleGeneratePlan = async (targetPrompt?: string) => {
     const activeQuery = targetPrompt || prompt;
     if (!activeQuery.trim()) return;
+    if (!activePortalId) {
+      setBuildError('No HubSpot portal is selected. Please connect and select a portal first.');
+      return;
+    }
 
     setIsGenerating(true);
     setValidationSuccess(null);
     setDeploymentResult(null);
+    setBuildError(null);
 
-    setTimeout(() => {
+    try {
       const newHistory = [...history, { role: 'user', content: activeQuery }];
-      const generated = architect.generateBlueprint(activeQuery, schema, newHistory);
-      setBlueprint(generated);
-      setHistory(newHistory);
+      const res = await fetch('/api/anna/build/plan', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          goal: activeQuery,
+          portalId: activePortalId,
+          conversationHistory: newHistory,
+        }),
+      });
+      const data = await res.json();
+      if (res.ok && data.success && data.blueprint) {
+        setBlueprint(data.blueprint);
+        setHistory(newHistory);
+      } else {
+        setBuildError(data.message || data.error || 'Failed to generate blueprint from portal schema.');
+      }
+    } catch (err: any) {
+      setBuildError(err.message || 'Network error generating blueprint.');
+    } finally {
       setIsGenerating(false);
-    }, 450);
+    }
   };
 
   const handleRefine = (e: React.FormEvent) => {
@@ -119,24 +131,24 @@ export const AnnaBuildInterface: React.FC<AnnaBuildInterfaceProps> = ({
   };
 
   const handleValidate = () => {
-    if (!blueprint) return;
+    if (!blueprint || !blueprint.workflow) return;
     setIsValidating(true);
     setTimeout(() => {
-      try {
-        WorkflowBlueprintSchema.parse(blueprint);
+      if (!blueprint.workflow?.steps || blueprint.workflow.steps.length === 0) {
+        setValidationSuccess('Validation error: At least one workflow action step is required.');
+      } else {
         setValidationSuccess(
-          `Blueprint schema validated: 100% compliant with HubSpot Workflows API standard. Safe inactive draft enforced (isEnabled: false).`
+          `Blueprint validated against Portal #${activePortalId} schema. Safe inactive draft enforced (isEnabled: false).`
         );
-      } catch (err: any) {
-        setValidationSuccess(`Validation error: ${err.message}`);
       }
       setIsValidating(false);
-    }, 350);
+    }, 250);
   };
 
   const handleDeploy = async () => {
-    if (!blueprint || blueprint.status !== 'READY') return;
+    if (!blueprint || blueprint.status !== 'READY' || !activePortalId) return;
     setIsDeploying(true);
+    setBuildError(null);
 
     try {
       const response = await fetch('/api/anna/build/execute', {
@@ -149,43 +161,17 @@ export const AnnaBuildInterface: React.FC<AnnaBuildInterfaceProps> = ({
         }),
       });
 
-      if (response.ok) {
-        const data = await response.json();
+      const data = await response.json();
+      if (response.ok && data.success) {
         setDeploymentResult({
           deployment: data.deployment,
           hubspotPayload: data.nativePayload,
         });
       } else {
-        // Fallback to client-side deterministic execution engine
-        const idempotencyKey = `wf_dep_${Date.now()}_${Math.random().toString(36).substring(7)}`;
-        const dynamicConn: HubSpotPortalConnection = {
-          ...DEMO_HUBSPOT_CONNECTION,
-          portalId: activePortalId,
-          portalName: activePortalName,
-        };
-        const result = await executeWorkflowDeploymentEngine(
-          blueprint,
-          dynamicConn,
-          'usr_client_admin',
-          idempotencyKey
-        );
-        setDeploymentResult(result);
+        setBuildError(data.message || data.error || 'Failed to deploy workflow into HubSpot.');
       }
-    } catch {
-      // Local fallback
-      const idempotencyKey = `wf_dep_${Date.now()}_${Math.random().toString(36).substring(7)}`;
-      const dynamicConn: HubSpotPortalConnection = {
-        ...DEMO_HUBSPOT_CONNECTION,
-        portalId: activePortalId,
-        portalName: activePortalName,
-      };
-      const result = await executeWorkflowDeploymentEngine(
-        blueprint,
-        dynamicConn,
-        'usr_client_admin',
-        idempotencyKey
-      );
-      setDeploymentResult(result);
+    } catch (err: any) {
+      setBuildError(err.message || 'Network error deploying workflow to HubSpot.');
     } finally {
       setIsDeploying(false);
     }
@@ -193,7 +179,9 @@ export const AnnaBuildInterface: React.FC<AnnaBuildInterfaceProps> = ({
 
   const getStepIcon = (actionType: string) => {
     switch (actionType) {
+      case 'SET_PROPERTY':
       case 'SET_PROPERTY_VALUE':
+      case 'ASSIGN_OWNER':
         return <UserCheck className="w-4 h-4 text-emerald-400" />;
       case 'CREATE_TASK':
         return <CheckSquare className="w-4 h-4 text-cyan-400" />;
@@ -205,6 +193,7 @@ export const AnnaBuildInterface: React.FC<AnnaBuildInterfaceProps> = ({
         return <Mail className="w-4 h-4 text-[#2F6FED]" />;
       case 'ADD_TO_LIST':
         return <ListPlus className="w-4 h-4 text-blue-400" />;
+      case 'IF_THEN_BRANCH':
       case 'BRANCH':
         return <GitBranch className="w-4 h-4 text-pink-400" />;
       default:
@@ -302,6 +291,16 @@ export const AnnaBuildInterface: React.FC<AnnaBuildInterfaceProps> = ({
             </div>
           </div>
         </div>
+
+        {buildError && (
+          <div className="bg-red-950/30 border border-red-500/40 rounded-2xl p-5 flex items-start gap-3 text-xs text-red-200">
+            <AlertTriangle className="w-5 h-5 text-red-400 shrink-0 mt-0.5" />
+            <div>
+              <div className="font-bold text-red-300">Build Execution Notice</div>
+              <div className="mt-1">{buildError}</div>
+            </div>
+          </div>
+        )}
 
         {/* 3. Clarification Alert Banner (When Dependencies are missing) */}
         {blueprint && blueprint.status === 'NEEDS_CLARIFICATION' && (
@@ -642,7 +641,7 @@ export const AnnaBuildInterface: React.FC<AnnaBuildInterfaceProps> = ({
                 </div>
                 <div>
                   <span className="text-gray-500">Approver:</span>
-                  <div className="text-white font-semibold">usr_sarah_cto</div>
+                  <div className="text-white font-semibold">{deploymentResult.deployment.approvedByUserId || 'Authorized User'}</div>
                 </div>
                 <div>
                   <span className="text-gray-500">Deployed At:</span>

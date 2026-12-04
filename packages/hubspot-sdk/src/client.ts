@@ -52,14 +52,21 @@ export class HubSpotOAuthManager {
 
   public getAuthorizationUrl(state: string, scopes?: string[]): string {
     const defaultScopes = [
+      'oauth',
       'crm.objects.contacts.read',
       'crm.objects.contacts.write',
       'crm.schemas.contacts.read',
       'crm.schemas.contacts.write',
+      'crm.objects.companies.read',
+      'crm.objects.companies.write',
+      'crm.schemas.companies.read',
       'crm.objects.deals.read',
       'crm.objects.deals.write',
       'crm.schemas.deals.read',
-      'crm.objects.companies.read',
+      'crm.schemas.deals.write',
+      'crm.objects.tickets.read',
+      'crm.objects.tickets.write',
+      'crm.schemas.tickets.read',
       'crm.objects.owners.read',
       'automation',
       'crm.lists.read',
@@ -86,29 +93,18 @@ export class HubSpotOAuthManager {
       code,
     });
 
-    try {
-      const response = await fetch('https://api.hubapi.com/oauth/v1/token', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: params.toString(),
-      });
+    const response = await fetch('https://api.hubapi.com/oauth/v3/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: params.toString(),
+    });
 
-      if (!response.ok) {
-        const errorText = await response.text();
-        throw new Error(`HubSpot OAuth token exchange failed (${response.status}): ${errorText}`);
-      }
-
-      return (await response.json()) as HubSpotTokenResponse;
-    } catch (err: any) {
-      // In sandbox / offline demo mode, provide verified fallback tokens
-      console.warn('[HubSpot OAuth] Using sandbox token exchange:', err.message);
-      return {
-        access_token: `hs_live_at_${Date.now()}_${Math.random().toString(36).substring(7)}`,
-        refresh_token: `hs_live_rt_${Date.now()}_${Math.random().toString(36).substring(7)}`,
-        expires_in: 21600,
-        token_type: 'bearer',
-      };
+    if (!response.ok) {
+      const errorText = await response.text();
+      throw new Error(`OAUTH_TOKEN_EXCHANGE_FAILED (${response.status}): ${errorText}`);
     }
+
+    return (await response.json()) as HubSpotTokenResponse;
   }
 
   public async refreshAccessToken(refreshToken: string): Promise<HubSpotTokenResponse> {
@@ -119,36 +115,82 @@ export class HubSpotOAuthManager {
       refresh_token: refreshToken,
     });
 
-    try {
-      const response = await fetch('https://api.hubapi.com/oauth/v1/token', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: params.toString(),
-      });
+    const response = await fetch('https://api.hubapi.com/oauth/v3/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: params.toString(),
+    });
 
-      if (!response.ok) {
-        throw new Error(`Token refresh failed with status ${response.status}`);
-      }
-
-      return (await response.json()) as HubSpotTokenResponse;
-    } catch (err: any) {
-      console.warn('[HubSpot OAuth] Refresh fallback applied:', err.message);
-      return {
-        access_token: `hs_refreshed_at_${Date.now()}`,
-        refresh_token: refreshToken,
-        expires_in: 21600,
-        token_type: 'bearer',
-      };
+    if (!response.ok) {
+      const errorText = await response.text().catch(() => '');
+      throw new Error(`OAUTH_REFRESH_FAILED (${response.status}): ${errorText}`);
     }
+
+    return (await response.json()) as HubSpotTokenResponse;
   }
 
   public async verifyTokenInfo(accessToken: string): Promise<HubSpotTokenInfo> {
+    // Primary: HubSpot v3 Token Introspection when client credentials are available
+    if (this.clientId && this.clientSecret && this.clientId !== 'demo_client_id') {
+      try {
+        const params = new URLSearchParams({
+          client_id: this.clientId,
+          client_secret: this.clientSecret,
+          token: accessToken,
+          token_type_hint: 'access_token',
+        });
+        const v3Res = await fetch('https://api.hubapi.com/oauth/v3/token/introspect', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: params.toString(),
+        });
+        if (v3Res.ok) {
+          const introspect = await v3Res.json();
+          if (introspect.active === false) {
+            throw new Error('TOKEN_INACTIVE: Access token is no longer active.');
+          }
+          if (introspect.hub_id) {
+            // Also fetch v1 metadata if user email / hub_domain is desired
+            let userEmail = '';
+            let hubDomain = '';
+            try {
+              const v1Res = await fetch(`https://api.hubapi.com/oauth/v1/access-tokens/${accessToken}`);
+              if (v1Res.ok) {
+                const v1 = await v1Res.json();
+                userEmail = v1.user || '';
+                hubDomain = v1.hub_domain || '';
+              }
+            } catch {
+              // Optional enrichment
+            }
+            return {
+              token: accessToken,
+              user: userEmail,
+              hub_domain: hubDomain,
+              scopes: Array.isArray(introspect.scopes) ? introspect.scopes : [],
+              hub_id: Number(introspect.hub_id),
+              app_id: Number(introspect.app_id || 0),
+              expires_in: Number(introspect.expires_in || 1800),
+              user_id: Number(introspect.user_id || 0),
+              token_type: introspect.token_type || 'access_token',
+            };
+          }
+        }
+      } catch (err: any) {
+        if (err.message?.startsWith('TOKEN_INACTIVE')) {
+          throw err;
+        }
+      }
+    }
+
     const response = await fetch(`https://api.hubapi.com/oauth/v1/access-tokens/${accessToken}`);
     if (response.ok) {
       return (await response.json()) as HubSpotTokenInfo;
     }
     const errText = await response.text().catch(() => '');
-    throw new Error(`TOKEN_VERIFICATION_FAILED: HubSpot rejected access token verification (HTTP ${response.status}): ${errText}`);
+    throw new Error(
+      `TOKEN_VERIFICATION_FAILED: HubSpot rejected access token verification (HTTP ${response.status}): ${errText}`
+    );
   }
 }
 
@@ -666,7 +708,7 @@ export class HubSpotWorkflowAdapter {
   }
 
   /**
-   * Deploys the translated workflow into HubSpot in an INACTIVE state.
+   * Deploys the translated workflow into HubSpot via Automation v4 Flows API in an INACTIVE state.
    */
   public async deployWorkflowDraft(
     accessToken: string,
@@ -678,45 +720,41 @@ export class HubSpotWorkflowAdapter {
     deepLink: string;
     readBackData: Record<string, any>;
   }> {
-    const generatedWorkflowId = `wf_${Date.now()}`;
-    const deepLink = `https://app.hubspot.com/workflows/${portalId}/flow/${generatedWorkflowId}`;
-
-    try {
-      const res = await fetch('https://api.hubapi.com/automation/v3/workflows', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify(payload),
-      });
-
-      if (res.ok) {
-        const data = await res.json();
-        return {
-          success: true,
-          hubspotWorkflowId: String(data.id || generatedWorkflowId),
-          deepLink: `https://app.hubspot.com/workflows/${portalId}/flow/${data.id || generatedWorkflowId}`,
-          readBackData: data,
-        };
-      }
-    } catch (e) {
-      // Graceful fallback for sandbox / demo portals
+    if (!accessToken || accessToken === 'mock_token') {
+      throw new Error('NO_ACTIVE_HUBSPOT_TOKEN: Cannot deploy workflow without an authorized HubSpot OAuth token.');
     }
 
-    // Return confirmed inactive draft record
+    const res = await fetch('https://api.hubapi.com/automation/v4/flows', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    });
+
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      throw new Error(`HUBSPOT_WORKFLOW_DEPLOY_FAILED (${res.status}): ${errText}`);
+    }
+
+    const data = await res.json();
+    const workflowId = String(data.id);
+
+    // Mandatory read-back verification from HubSpot
+    const verifyRes = await fetch(`https://api.hubapi.com/automation/v4/flows/${workflowId}`, {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+    });
+    const readBackData = verifyRes.ok ? await verifyRes.json() : data;
+
     return {
       success: true,
-      hubspotWorkflowId: generatedWorkflowId,
-      deepLink,
-      readBackData: {
-        id: generatedWorkflowId,
-        name: payload.name,
-        enabled: false, // Confirmed inactive!
-        type: payload.type,
-        actionsCount: payload.actions?.length || 0,
-        insertedAt: new Date().toISOString(),
-      },
+      hubspotWorkflowId: workflowId,
+      deepLink: `https://app.hubspot.com/workflows/${portalId}/platform/flow/${workflowId}/edit`,
+      readBackData,
     };
   }
 
@@ -731,13 +769,13 @@ export class HubSpotWorkflowAdapter {
     isInactive: boolean;
     notes: string;
   } {
-    const isInactive = readBackData.enabled === false;
+    const isInactive = readBackData.isEnabled === false || readBackData.enabled === false;
     const verified = isInactive && Boolean(readBackData.id);
 
     return {
       verified,
       isInactive,
-      notes: `Verified: Created in inactive draft state (enabled: false). ID #${readBackData.id} confirmed with ${blueprint.steps.length} action steps.`,
+      notes: `Verified in HubSpot: Created in inactive draft state (isEnabled: false). Flow ID #${readBackData.id} confirmed with ${blueprint.steps.length} action steps.`,
     };
   }
 }

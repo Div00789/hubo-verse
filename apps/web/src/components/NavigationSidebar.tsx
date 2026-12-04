@@ -15,10 +15,11 @@ import {
   ShieldAlert,
   Users,
   X,
+  Workflow,
 } from 'lucide-react';
 import { BrandLogo } from './BrandLogo';
 
-export type ActiveTab = 'home' | 'anna' | 'portals' | 'academy' | 'experts' | 'projects' | 'settings';
+export type ActiveTab = 'home' | 'anna' | 'portals' | 'workflows' | 'academy' | 'experts' | 'projects' | 'settings';
 
 interface NavigationSidebarProps {
   activeTab: ActiveTab;
@@ -157,6 +158,17 @@ export const NavigationSidebar: React.FC<NavigationSidebarProps> = ({
           >
             <Radio className="w-4 h-4 text-emerald-400" />
             <span>Connected Portals</span>
+          </button>
+
+          <button
+            onClick={() => setActiveTab('workflows')}
+            className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm font-medium transition-all mt-1 ${activeTab === 'workflows'
+                ? 'bg-[#1E293B] text-white border-l-2 border-amber-400 font-semibold'
+                : 'text-gray-300 hover:bg-[#131B2E] hover:text-white'
+              }`}
+          >
+            <Workflow className="w-4 h-4 text-amber-400" />
+            <span>Workflows</span>
           </button>
 
           <button
