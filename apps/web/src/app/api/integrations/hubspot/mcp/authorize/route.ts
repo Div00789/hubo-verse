@@ -1,26 +1,23 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { generatePkceChallenge } from '@huboverse/hubspot-sdk';
 import crypto from 'crypto';
-import {
-  resolveHubSpotClientCredentials,
-  resolveHubSpotRedirectUri,
-  resolveRequestOrigin,
-} from '@/lib/hubspot-oauth-config';
 
 export const dynamic = 'force-dynamic';
 
 export async function GET(request: NextRequest) {
-  const { clientId: configuredClientId } = resolveHubSpotClientCredentials();
+  // Read Client ID from server environment or use registered App ID / Client ID
   const clientId =
     process.env.HUBSPOT_MCP_CLIENT_ID ||
-    configuredClientId ||
+    process.env.HUBSPOT_CLIENT_ID ||
     '9e468bc7-5fce-4556-b0bb-bbbeedf1b51e';
 
-  const origin = resolveRequestOrigin(request);
-  const redirectUri = resolveHubSpotRedirectUri(
-    request,
-    '/api/integrations/hubspot/mcp/callback'
-  );
+  const origin = request.nextUrl.origin;
+  const isLocalhost = origin.includes('localhost') || origin.includes('127.0.0.1');
+
+  // Construct Redirect URI matching registered endpoint
+  const redirectUri = isLocalhost
+    ? `${origin}/api/integrations/hubspot/mcp/callback`
+    : process.env.HUBSPOT_MCP_REDIRECT_URI || `${origin}/api/integrations/hubspot/mcp/callback`;
 
   // Generate cryptographically secure CSRF state
   const state = `hvmcp_${crypto.randomBytes(16).toString('hex')}`;
@@ -57,12 +54,12 @@ export async function GET(request: NextRequest) {
 
   const response = NextResponse.redirect(authUrl);
 
-  // Store CSRF state and PKCE code_verifier in short-lived cookies
-  const isHttps = origin.startsWith('https://');
+  // Store CSRF state and PKCE code_verifier in secure short-lived cookies
+  const isProduction = process.env.NODE_ENV === 'production';
 
   response.cookies.set('hubspot_mcp_state', state, {
     httpOnly: true,
-    secure: isHttps,
+    secure: isProduction,
     sameSite: 'lax',
     maxAge: 60 * 15, // 15 mins
     path: '/',
@@ -70,7 +67,7 @@ export async function GET(request: NextRequest) {
 
   response.cookies.set('hubspot_mcp_verifier', pkce.codeVerifier, {
     httpOnly: true,
-    secure: isHttps,
+    secure: isProduction,
     sameSite: 'lax',
     maxAge: 60 * 15,
     path: '/',
