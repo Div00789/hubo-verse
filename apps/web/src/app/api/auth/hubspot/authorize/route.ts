@@ -1,20 +1,18 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { HubSpotOAuthManager } from '@huboverse/hubspot-sdk';
 import crypto from 'crypto';
+import {
+  resolveHubSpotClientCredentials,
+  resolveHubSpotRedirectUri,
+  resolveRequestOrigin,
+} from '@/lib/hubspot-oauth-config';
 
 export const dynamic = 'force-dynamic';
 
 export async function GET(request: NextRequest) {
-  const clientId = process.env.HUBSPOT_CLIENT_ID;
-  const clientSecret = process.env.HUBSPOT_CLIENT_SECRET;
-  const origin = request.nextUrl.origin;
-  const isLocalhost = origin.includes('localhost') || origin.includes('127.0.0.1');
-  const envRedirect = process.env.HUBSPOT_REDIRECT_URI;
-  const redirectUri = isLocalhost
-    ? `${origin}/api/auth/hubspot/callback`
-    : envRedirect && envRedirect.includes('/api/auth/hubspot/callback')
-    ? envRedirect
-    : `${origin}/api/auth/hubspot/callback`;
+  const { clientId, clientSecret } = resolveHubSpotClientCredentials();
+  const origin = resolveRequestOrigin(request);
+  const redirectUri = resolveHubSpotRedirectUri(request);
 
   // Detect missing credentials
   if (!clientId || !clientSecret || clientId === 'demo_client_id') {
@@ -58,7 +56,7 @@ export async function GET(request: NextRequest) {
   const response = NextResponse.redirect(authUrl);
   response.cookies.set('hubspot_oauth_state', state, {
     httpOnly: true,
-    secure: process.env.NODE_ENV === 'production',
+    secure: origin.startsWith('https://'),
     sameSite: 'lax',
     maxAge: 60 * 15, // 15 minutes
     path: '/',

@@ -84,14 +84,21 @@ export class HubSpotOAuthManager {
     return `https://app.hubspot.com/oauth/authorize?${params.toString()}`;
   }
 
-  public async exchangeCodeForTokens(code: string): Promise<HubSpotTokenResponse> {
+  public async exchangeCodeForTokens(
+    code: string,
+    codeVerifier?: string
+  ): Promise<HubSpotTokenResponse> {
     const params = new URLSearchParams({
       grant_type: 'authorization_code',
       client_id: this.clientId,
-      client_secret: this.clientSecret,
       redirect_uri: this.redirectUri,
       code,
     });
+    if (codeVerifier) {
+      params.set('code_verifier', codeVerifier);
+    } else if (this.clientSecret) {
+      params.set('client_secret', this.clientSecret);
+    }
 
     const response = await fetch('https://api.hubapi.com/oauth/v3/token', {
       method: 'POST',
